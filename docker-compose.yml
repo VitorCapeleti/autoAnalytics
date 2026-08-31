@@ -77,9 +77,12 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       MINIO_SECURE: "false"
-      AI_API_KEY: ${AI_API_KEY} #
+      OPENROUTER_API_KEY: ${AI_API_KEY}
+      OPENROUTER_MODEL: ${AI_MODEL_NAME}
+      LEXCALC_TMP_DIR: /mnt/data/lexcalc
     volumes:
       - /dados_processos/logs/worker:/app/logs
+      - /dados_processos/tmp_lexcalc:/mnt/data/lexcalc
     networks:
       - lexcalc-net
 
