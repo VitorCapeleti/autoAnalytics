@@ -22,6 +22,7 @@ class PdfSegmenter:
     def segment_by_toc(self, file_path: Path, output_dir: Path) -> List[Dict[str, str]]:
         doc = fitz.open(str(file_path))
         toc = doc.get_toc()
+        total_pages = len(doc)
         
         if not toc:
             logger.warning(f"TOC ausente em {file_path}. Acionando fallback geométrico.")
@@ -30,11 +31,10 @@ class PdfSegmenter:
             return segments
             
         segmented_files = []
-        total_pages = len(doc)
+        pages_retained = 0  # Tracker de páginas mantidas
         
         for i, item in enumerate(toc):
             level, title, start_page = item
-            
             if not self._is_target_document(title):
                 continue
                 
@@ -44,8 +44,20 @@ class PdfSegmenter:
                 
             output_file = self._generate_output_path(output_dir, title, start_page, end_page)
             self._extract_pages(doc, max(0, start_page - 1), end_page - 1, output_file)
-            segmented_files.append({"title": title, "path": str(output_file)})
             
+            retained = (end_page - start_page) + 1
+            pages_retained += retained
+            
+            segmented_files.append({
+                "title": title, 
+                "path": str(output_file),
+                "pages": retained
+            })
+            
+        # Log de Validação de Otimização
+        reduction = 100 - ((pages_retained / total_pages) * 100) if total_pages > 0 else 0
+        logger.info(f"Otimização PDF: Original={total_pages} pgs | Extraído={pages_retained} pgs | Redução={reduction:.2f}%")
+        
         doc.close()
         return segmented_files
 

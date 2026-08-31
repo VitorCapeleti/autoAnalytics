@@ -3,9 +3,9 @@ import sys
 import os
 import logging
 import threading
-from worker.database.repository import ProcessRepository
-from worker.storage.minio_manager import MinioManager
-from worker.pipeline.orchestrator import PipelineOrchestrator
+from database.repository import ProcessRepository
+from storage.minio_manager import MinioManager
+from pipeline.orchestrator import PipelineOrchestrator
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
