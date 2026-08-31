@@ -11,4 +11,4 @@ pymupdf==1.24.9
 rank-bm25>=0.2.2
 sentence-transformers>=3.0.1
 scikit-learn>=1.5.0
-sambanova
+openai>=1.12.0

@@ -71,7 +71,7 @@ class PipelineOrchestrator:
             logger.info(f"Contexto montado: {len(unique_chunks)} blocos únicos (~{len(context)//4} tokens).")
             
             # 4. Inferência: Agente Analista
-            logger.info(f"Submetendo processo {process_num} ao Analista LLM (Groq)...")
+            logger.info(f"Submetendo processo {process_num} ao Analista LLM...")
             analysis_data = self.analyst.analyze(context, process_num)
             
             report_path = self.analyst.generate_report(analysis_data, process_num, output_dir)

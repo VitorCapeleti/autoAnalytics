@@ -3,17 +3,17 @@ import io
 import logging
 import pandas as pd
 from pathlib import Path
-from sambanova import SambaNova
+from openai import OpenAI
 
 logger = logging.getLogger(__name__)
 
 class TypistAgent:
     def __init__(self):
-        self.client = SambaNova(
-            api_key=os.getenv("SAMBANOVA_API_KEY"),
-            base_url="https://api.sambanova.ai/v1"
+        self.client = OpenAI(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=os.getenv("OPENROUTER_API_KEY")
         )
-        self.model = os.getenv("SAMBANOVA_MODEL", "Meta-Llama-3.3-70B-Instruct")
+        self.model = os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3-super-120b-a12b:free")
 
     def process_tabular_data(self, text_context: str, process_num: str, output_dir: Path) -> list[Path]:
         system_prompt = """
@@ -31,8 +31,7 @@ class TypistAgent:
                 {"role": "user", "content": user_prompt}
             ],
             model=self.model,
-            temperature=0.0,
-            top_p=0.1
+            temperature=0.0
         )
         
         csv_content = response.choices[0].message.content.strip()
