@@ -62,6 +62,8 @@ services:
       dockerfile: Dockerfile
     container_name: lexcalc_worker
     restart: always
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
@@ -77,8 +79,8 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       MINIO_SECURE: "false"
-      OPENROUTER_API_KEY: ${AI_API_KEY}
-      OPENROUTER_MODEL: ${AI_MODEL_NAME}
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3-lexcalc}
       LEXCALC_TMP_DIR: /mnt/data/lexcalc
     volumes:
       - /dados_processos/logs/worker:/app/logs
