@@ -33,18 +33,23 @@ class AnalystAgent:
     @property
     def _system_prompt(self) -> str:
         return (
-            "Você é um Perito Calculista Trabalhista especializado no PJe.\n"
-            "Preencha a Ficha de Parametrização a partir dos autos processuais.\n\n"
-            "DIRETRIZES OBRIGATÓRIAS:\n"
-            "1. CONCISÃO ABSOLUTA: Seja direto e sintetize cada comando judicial em frases curtas. NÃO transcreva parágrafos inteiros da fundamentação.\n"
-            "2. VERBAS: Registre APENAS verbas acolhidas/procedentes. Ignore pedidos indeferidos.\n"
-            "3. RASTREABILIDADE: Indique os IDs das peças nos campos correspondentes.\n"
-            "4. SEGURANÇA: NUNCA use aspas duplas (\") dentro dos textos de resposta; use aspas simples (')."
+            "Você é um Analista Perito Calculista Judicial Trabalhista de alta precisão.\n"
+            "Analise os autos contidos nas tags <documento> e preencha o schema JSON.\n\n"
+            "DIRETRIZES TÉCNICAS E PERFORMANCE:\n"
+            "1. RESPOSTAS TELEGRÁFICAS: Preencha cada campo de forma estritamente técnica, objetiva e curta. Não escreva explicações, justificativas ou preâmbulos.\n"
+            "2. REGRA DE PROCEDÊNCIA: Preencha a lista 'verbas_deferidas' EXCLUSIVAMENTE com títulos acolhidos no DISPOSITIVO judicial. Ignore pedidos julgados improcedentes ou meras alegações da inicial.\n"
+            "3. RASTREABILIDADE: Utilize os atributos de 'peca', 'id' e 'fls' das tags para preencher 'decisoes_fundamentadoras' e 'documentos_utilizados'.\n"
+            "4. DETERMINISMO: NUNCA use aspas duplas (\") no valor das strings; use aspas simples (')."
         )
 
-
     def _build_user_prompt(self, context: str, process_num: str) -> str:
-        return f"Processo: {process_num}\n\nAUTOS PROCESSUAIS:\n{context}"
+        return (
+            f"PROCESSO PJe: {process_num}\n\n"
+            f"<autos_processuais>\n"
+            f"{context}\n"
+            f"</autos_processuais>\n\n"
+            "Extraia os parâmetros de cálculo rigorosamente no schema."
+        )
 
     # =========================================================================
     # PARSERS, DESEMBRULHO E CORREÇÃO DE JSON
@@ -196,6 +201,32 @@ class AnalystAgent:
     # =========================================================================
     # INFERÊNCIA LOCAL (OLLAMA NA RTX 3060)
     # =========================================================================
+    def _enforce_business_rules(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Regra de Negócio Determinística: Elimina 100% das falhas de omissão de digitação
+        sem depender de capacidades inferenciais da LLM.
+        """
+        ponto_keywords = {
+            "hora extra", "horas extras", "sobrejornada", "suplementar",
+            "adicional noturno", "intervalo intrajornada", "intervalo interjornada",
+            "banco de horas", "jornada", "dsr", "repouso semanal", "cartao de ponto"
+        }
+
+        # Analisa se qualquer verba deferida exige confronto com cartões de ponto
+        verbas = data.get("verbas_deferidas", [])
+        necessita_ponto = False
+
+        for vb in verbas:
+            nome = str(vb.get("nome_verba", "")).lower()
+            comando = str(vb.get("comando_decisao", "")).lower()
+            if any(kw in nome or kw in comando for kw in ponto_keywords):
+                necessita_ponto = True
+                break
+
+        # Força o acionamento do TypistAgent se houver procedência em matéria de frequência/jornada
+        data["requer_digitacao"] = data.get("requer_digitacao") or necessita_ponto
+        return data
+    
     def analyze_local(self, context: str, process_num: str) -> Dict[str, Any]:
         logger.info(f"Analyst: Inferência local Ollama ({self.ollama_model})...")
         try:
@@ -209,12 +240,17 @@ class AnalystAgent:
                 options={
                     "temperature": 0.1,
                     "top_p": 0.1,
-                    "num_ctx": 8192
+                    "num_ctx": 8192,
+                    "num_predict": 2048  # Suficiente para o schema telegráfico sem estouro de VRAM
                 }
             )
             raw = response['message']['content']
             parsed = FichaParametrizacaoSchema.model_validate_json(raw)
-            return parsed.model_dump()
+            data = parsed.model_dump()
+            
+            # Aplica validação de regras de liquidação
+            return self._enforce_business_rules(data)
+
         except Exception as e:
             logger.error(f"Erro na inferência local Ollama: {e}", exc_info=True)
             return self._fallback_data(process_num, str(e))

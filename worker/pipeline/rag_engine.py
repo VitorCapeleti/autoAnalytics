@@ -156,27 +156,45 @@ class HybridRAG:
 
     def extract_thematic_context(self) -> str:
         """
-        Executa mineração em paralelo por cada eixo temático exigido pela Ficha.
-        Consolida o contexto desduplicado dentro do limite operacional de ~3.500 tokens.
+        Executa queries em linguagem natural otimizadas para Dense + BM25,
+        garantindo captura prioritária do Dispositivo e Dados Contratuais.
         """
+        targeted_queries = [
+            # 1. Dispositivo e Mérito (Núcleo Decisório)
+            "Dispositivo da sentença acolho julgo procedente em parte condenar a reclamada",
+            # 2. Dados Contratuais e Remuneração
+            "Admissão demissão modalidade da rescisão último salário evolução salarial cargo função",
+            # 3. Horas Extras e Jornada (Gatilho de Liquidação)
+            "Condenação horas extras jornada de trabalho intervalo intrajornada adicional noturno base de cálculo",
+            # 4. Liquidação, Juros e Encargos
+            "Critérios de liquidação juros de mora correção monetária ADC 58 índice IPCA-E taxa SELIC honorários"
+        ]
+
         selected_chunks: Dict[str, Dict[str, Any]] = {}
 
-        for axis_name, keywords in self.TARGET_AXES.items():
-            query = " ".join(keywords)
-            # Recupera os 3 melhores trechos de cada dimensão estrutural
-            axis_results = self.search(query=query, top_k=3)
-            for res in axis_results:
-                chunk_id = res["chunk_id"]
-                if chunk_id not in selected_chunks:
-                    selected_chunks[chunk_id] = res
+        # 1. Busca prioritária de chunks com âncoras explícitas de DISPOSITIVO
+        for c in self.chunks:
+            upper_text = c["text"].upper()
+            if "DISPOSITIVO" in upper_text or "POSTO ISSO" in upper_text or "PELO EXPOSTO" in upper_text:
+                if "JULGO" in upper_text or "CONDENO" in upper_text:
+                    selected_chunks[c["chunk_id"]] = c
 
-        # Monta string de contexto formatada com os metadados necessários para preencher a ficha
+        # 2. Busca Híbrida Semântica
+        for query in targeted_queries:
+            results = self.search(query=query, top_k=2)
+            for res in results:
+                cid = res["chunk_id"]
+                if cid not in selected_chunks:
+                    selected_chunks[cid] = res
+
+        # 3. Formatação compacta e estruturada com tags XML (melhor compreensão pelo Qwen)
         context_blocks = []
         for c in selected_chunks.values():
             block = (
-                f"--- [DOC: {c['peca_titulo']} | ID PJe: {c['pje_id']} | Fls. {c['fls']} | Data: {c['data']}] ---\n"
-                f"{c['text']}\n"
+                f'<documento peca="{c["peca_titulo"]}" id="{c["pje_id"]}" fls="{c["fls"]}">\n'
+                f'{c["text"]}\n'
+                f'</documento>'
             )
             context_blocks.append(block)
 
-        return "\n".join(context_blocks)
+        return "\n\n".join(context_blocks)
