@@ -156,38 +156,37 @@ class HybridRAG:
 
     def extract_thematic_context(self) -> str:
         """
-        Executa queries em linguagem natural otimizadas para Dense + BM25,
-        garantindo captura prioritária do Dispositivo e Dados Contratuais.
+        Recupera o núcleo decisório contínuo (Dispositivo integral)
+        e aprofunda a mineração semântica com top_k expandido.
         """
-        targeted_queries = [
-            # 1. Dispositivo e Mérito (Núcleo Decisório)
-            "Dispositivo da sentença acolho julgo procedente em parte condenar a reclamada",
-            # 2. Dados Contratuais e Remuneração
-            "Admissão demissão modalidade da rescisão último salário evolução salarial cargo função",
-            # 3. Horas Extras e Jornada (Gatilho de Liquidação)
-            "Condenação horas extras jornada de trabalho intervalo intrajornada adicional noturno base de cálculo",
-            # 4. Liquidação, Juros e Encargos
-            "Critérios de liquidação juros de mora correção monetária ADC 58 índice IPCA-E taxa SELIC honorários"
-        ]
-
         selected_chunks: Dict[str, Dict[str, Any]] = {}
 
-        # 1. Busca prioritária de chunks com âncoras explícitas de DISPOSITIVO
+        # 1. Âncoras do Dispositivo e Conclusão (Prioridade Máxima)
         for c in self.chunks:
             upper_text = c["text"].upper()
-            if "DISPOSITIVO" in upper_text or "POSTO ISSO" in upper_text or "PELO EXPOSTO" in upper_text:
-                if "JULGO" in upper_text or "CONDENO" in upper_text:
-                    selected_chunks[c["chunk_id"]] = c
+            if any(term in upper_text for term in ["DISPOSITIVO", "POSTO ISSO", "PELO EXPOSTO", "ANTE O EXPOSTO", "III - CONCLUS"]):
+                selected_chunks[c["chunk_id"]] = c
 
-        # 2. Busca Híbrida Semântica
+        # 2. Consultas Aprofundadas por Eixo de Liquidação
+        targeted_queries = [
+            # Mérito e Deferimentos
+            "acolho julgo procedente em parte condenar pagamento horas extras intervalo adicional",
+            # Base de Cálculo, Divisor e Reflexos (Profundidade)
+            "base de cálculo evolução salarial adicional reflexos dsr aviso prévio 13 salário férias fgts divisor 220",
+            # Dedução e Critérios de Liquidação
+            "dedução compensação valores pagos idêntico título mês a mês OJ 415 critérios de liquidação",
+            # Encargos, Índices e Juros
+            "correção monetária índice IPCA-E taxa SELIC ADC 58 juros de mora honorários sucumbenciais periciais"
+        ]
+
         for query in targeted_queries:
-            results = self.search(query=query, top_k=2)
+            results = self.search(query=query, top_k=4)  # Expandido de 2 para 4
             for res in results:
                 cid = res["chunk_id"]
                 if cid not in selected_chunks:
                     selected_chunks[cid] = res
 
-        # 3. Formatação compacta e estruturada com tags XML (melhor compreensão pelo Qwen)
+        # 3. Montagem do Bloco Estruturado
         context_blocks = []
         for c in selected_chunks.values():
             block = (

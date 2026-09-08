@@ -42,15 +42,6 @@ class AnalystAgent:
             "4. DETERMINISMO: NUNCA use aspas duplas (\") no valor das strings; use aspas simples (')."
         )
 
-    def _build_user_prompt(self, context: str, process_num: str) -> str:
-        return (
-            f"PROCESSO PJe: {process_num}\n\n"
-            f"<autos_processuais>\n"
-            f"{context}\n"
-            f"</autos_processuais>\n\n"
-            "Extraia os parâmetros de cálculo rigorosamente no schema."
-        )
-
     # =========================================================================
     # PARSERS, DESEMBRULHO E CORREÇÃO DE JSON
     # =========================================================================
@@ -75,16 +66,69 @@ class AnalystAgent:
 
     @staticmethod
     def _unwrap_root_dict(data: Dict[str, Any]) -> Dict[str, Any]:
-        """Resolve envelopamento indevido de modelos como MiniMax."""
-        expected_keys = {"identificacao", "contrato", "verbas_deferidas", "atualizacao_encargos"}
-        
-        # Se o retorno tiver apenas uma chave e dentro dela estiver o schema real, sobe de nível
+        """
+        Normaliza respostas de modelos como Nemotron, MiniMax e Llama:
+        1. Remove chave raiz envelopada (ex: {"ficha_calculo": {...}}).
+        2. Mapeia chaves PascalCase/Classe para snake_case esperado pelo Pydantic.
+        """
+        if not isinstance(data, dict):
+            return {}
+
+        # Mapeamento de variações comuns emitidas por LLMs
+        KEY_ALIASES = {
+            "identificacaoprocesso": "identificacao",
+            "identificacao_processo": "identificacao",
+            "identificacao": "identificacao",
+            
+            "dadoscontratuais": "contrato",
+            "dados_contratuais": "contrato",
+            "contrato": "contrato",
+            
+            "decisaofundamentadora": "decisoes_fundamentadoras",
+            "decisoesfundamentadoras": "decisoes_fundamentadoras",
+            "decisoes_fundamentadoras": "decisoes_fundamentadoras",
+            
+            "verbaparametrizada": "verbas_deferidas",
+            "verbasparametrizadas": "verbas_deferidas",
+            "verbas_deferidas": "verbas_deferidas",
+            
+            "criteriosatualizacaoencargos": "atualizacao_encargos",
+            "criterios_atualizacao_encargos": "atualizacao_encargos",
+            "atualizacao_encargos": "atualizacao_encargos",
+            
+            "pontoatencao": "pontos_atencao",
+            "pontosatencao": "pontos_atencao",
+            "pontos_atencao": "pontos_atencao",
+            
+            "documentoutilizado": "documentos_utilizados",
+            "documentosutilizados": "documentos_utilizados",
+            "documentos_utilizados": "documentos_utilizados",
+            
+            "requer_digitacao": "requer_digitacao",
+            "requerdigitacao": "requer_digitacao"
+        }
+
+        # Se houver apenas uma chave externa envelopando tudo, extrai o miolo
         if len(data) == 1:
             inner_val = next(iter(data.values()))
-            if isinstance(inner_val, dict) and any(k in inner_val for k in expected_keys):
-                logger.info("Heurística: Envelopamento externo detectado e removido.")
-                return inner_val
-        return data
+            if isinstance(inner_val, dict):
+                data = inner_val
+
+        # Normaliza as chaves do dicionário para snake_case canônico
+        normalized = {}
+        for k, v in data.items():
+            clean_k = k.lower().replace("_", "").replace("-", "")
+            target_key = KEY_ALIASES.get(clean_k, k)
+            
+            # Se for uma única verba/decisão que deveria ser lista, converte em lista
+            if target_key in ("verbas_deferidas", "decisoes_fundamentadoras", "documentos_utilizados"):
+                if isinstance(v, dict):
+                    v = [v]
+                elif not isinstance(v, list):
+                    v = []
+            normalized[target_key] = v
+
+        return normalized
 
     def _self_heal_json(self, raw_bad_output: str, error_details: str) -> Dict[str, Any]:
         """Loop de correção rápida: reenvia apenas o JSON quebrado e o erro sem o contexto do PDF."""
@@ -125,73 +169,107 @@ class AnalystAgent:
         parsed = self._clean_and_parse_json(fixed_text)
         return self._unwrap_root_dict(parsed)
 
+    def _build_context_with_preamble(self, context: str, process_num: str, pre_meta: Optional[Dict[str, str]]) -> str:
+        """Padroniza a injeção de metadados cadastrais e relatório para qualquer LLM."""
+        meta = pre_meta or {}
+        bloco_cadastral = (
+            f"<metadados_obrigatorios>\n"
+            f"Numero: {meta.get('numero_processo', process_num)}\n"
+            f"Reclamante: {meta.get('reclamante', 'N/A')}\n"
+            f"Reclamada: {meta.get('reclamada', 'N/A')}\n"
+            f"Vara/TRT: {meta.get('vara_trt', 'N/A')}\n"
+            f"Data Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n"
+            f"</metadados_obrigatorios>\n\n"
+            f"<relatorio_sentenca_fatos>\n"
+            f"{meta.get('relatorio_contratual', '')}\n"
+            f"</relatorio_sentenca_fatos>"
+        )
+        return (
+            f"PROCESSO PJe: {process_num}\n\n"
+            f"{bloco_cadastral}\n\n"
+            f"=== DECISÕES E DISPOSITIVO (RAG) ===\n\n"
+            f"{context}\n\n"
+            f"Preencha estritamente a Ficha de Parametrização no schema solicitado."
+        )
+    def _apply_post_processing(self, data: Dict[str, Any], pre_meta: Optional[Dict[str, str]]) -> Dict[str, Any]:
+        """
+        Garante simetria total entre local e remoto:
+        1. Mescla determinística de metadados cadastrais omitidos pela LLM.
+        2. Aplicação da regra de negócio de acionamento do TypistAgent.
+        """
+        meta = pre_meta or {}
+        id_data = data.setdefault("identificacao", {})
+
+        # Pós-validação cadastral defensiva
+        campos_cadastrais = ["numero_processo", "reclamante", "reclamada", "vara_trt", "data_ajuizamento"]
+        for key in campos_cadastrais:
+            val_atual = id_data.get(key)
+            val_harvester = meta.get(key)
+            if (val_atual in ("N/A", "", None) or not str(val_atual).strip()) and val_harvester not in ("N/A", "", None):
+                id_data[key] = val_harvester
+
+        # Regra de negócio de jornada/liquidação
+        return self._enforce_business_rules(data)
+
     # =========================================================================
     # INFERÊNCIA REMOTA (OPENROUTER COM TOOL CALLING + FALLBACK)
     # =========================================================================
-    def analyze_openrouter(self, context: str, process_num: str) -> Dict[str, Any]:
-        logger.info(f"Analyst: Inferência remota via OpenRouter ({self.openrouter_model})...")
+    def analyze_openrouter(
+        self, 
+        context: str, 
+        process_num: str, 
+        pre_meta: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
+        logger.info(f"Analyst: Inferência remota OpenRouter ({self.openrouter_model})...")
         if not self.openrouter_api_key:
-            raise ValueError("OPENROUTER_API_KEY / AI_API_KEY ausente.")
+            raise ValueError("OPENROUTER_API_KEY ausente.")
 
+        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta)
         headers = {
             "Authorization": f"Bearer {self.openrouter_api_key}",
             "Content-Type": "application/json"
         }
 
-        # Declara Tool Calling (Function Calling) com o Schema do Pydantic
-        schema = FichaParametrizacaoSchema.model_json_schema()
-        tools = [{
-            "type": "function",
-            "function": {
-                "name": "gerar_ficha_parametrizacao",
-                "description": "Registra os parâmetros consolidados para elaboração do cálculo trabalhista.",
-                "parameters": schema
-            }
-        }]
+        # Reforça schema no prompt para modelos que não suportam grammar sampling nativo
+        schema_json = json.dumps(FichaParametrizacaoSchema.model_json_schema(), ensure_ascii=False)
+        system_instructions = (
+            f"{self._system_prompt}\n\n"
+            f"SCHEMA JSON OBRIGATÓRIO:\n{schema_json}"
+        )
 
         payload = {
             "model": self.openrouter_model,
             "messages": [
-                {"role": "system", "content": self._system_prompt},
-                {"role": "user", "content": self._build_user_prompt(context, process_num)}
+                {"role": "system", "content": system_instructions},
+                {"role": "user", "content": user_prompt}
             ],
-            "tools": tools,
-            "tool_choice": {"type": "function", "function": {"name": "gerar_ficha_parametrizacao"}},
             "temperature": 0.1,
-            "max_tokens": 4096
+            "max_tokens": 4096,
+            "response_format": {"type": "json_object"}
         }
 
         raw_output = ""
         try:
             resp = requests.post(self.openrouter_url, headers=headers, json=payload, timeout=120)
             resp.raise_for_status()
-            res_data = resp.json()
-            choice = res_data["choices"][0]["message"]
+            choice = resp.json()["choices"][0]["message"]
+            raw_output = choice.get("content", "")
 
-            # Extração via Tool Call ou Fallback em Content
-            if choice.get("tool_calls"):
-                raw_output = choice["tool_calls"][0]["function"]["arguments"]
-            else:
-                raw_output = choice.get("content", "")
-
-            # 1. Limpeza de formatação
             dict_data = self._clean_and_parse_json(raw_output)
-            # 2. Desembrulho de chave mãe (caso MiniMax)
             dict_data = self._unwrap_root_dict(dict_data)
-            # 3. Validação estrita
             validated = FichaParametrizacaoSchema.model_validate(dict_data)
-            return validated.model_dump()
+            data = validated.model_dump()
+            return self._apply_post_processing(data, pre_meta)
 
         except (json.JSONDecodeError, ValidationError) as err:
-            logger.warning(f"Falha inicial de validação: {err}. Tentando auto-correção...")
+            logger.warning(f"Falha de validação remota: {err}. Acionando auto-correção...")
             try:
-                # Dispara auto-correção passando apenas o payload quebrado e o erro
                 fixed_dict = self._self_heal_json(raw_output, str(err))
                 validated = FichaParametrizacaoSchema.model_validate(fixed_dict)
-                logger.info("JSON reparado com sucesso via self-healing.")
-                return validated.model_dump()
+                data = validated.model_dump()
+                return self._apply_post_processing(data, pre_meta)
             except Exception as heal_err:
-                logger.error(f"Auto-correção falhou: {heal_err}", exc_info=True)
+                logger.error(f"Auto-correção remota falhou: {heal_err}", exc_info=True)
                 return self._fallback_data(process_num, f"Erro remoto: {str(heal_err)}")
 
         except Exception as e:
@@ -227,39 +305,49 @@ class AnalystAgent:
         data["requer_digitacao"] = data.get("requer_digitacao") or necessita_ponto
         return data
     
-    def analyze_local(self, context: str, process_num: str) -> Dict[str, Any]:
+    def analyze_local(
+        self, 
+        context: str, 
+        process_num: str, 
+        pre_meta: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
         logger.info(f"Analyst: Inferência local Ollama ({self.ollama_model})...")
+        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta)
+
         try:
             response = self.ollama_client.chat(
                 model=self.ollama_model,
                 messages=[
                     {"role": "system", "content": self._system_prompt},
-                    {"role": "user", "content": self._build_user_prompt(context, process_num)}
+                    {"role": "user", "content": user_prompt}
                 ],
                 format=FichaParametrizacaoSchema.model_json_schema(),
                 options={
                     "temperature": 0.1,
                     "top_p": 0.1,
                     "num_ctx": 8192,
-                    "num_predict": 2048  # Suficiente para o schema telegráfico sem estouro de VRAM
+                    "num_predict": 2048
                 }
             )
             raw = response['message']['content']
             parsed = FichaParametrizacaoSchema.model_validate_json(raw)
             data = parsed.model_dump()
-            
-            # Aplica validação de regras de liquidação
-            return self._enforce_business_rules(data)
+            return self._apply_post_processing(data, pre_meta)
 
         except Exception as e:
             logger.error(f"Erro na inferência local Ollama: {e}", exc_info=True)
             return self._fallback_data(process_num, str(e))
 
-    def analyze(self, context: str, process_num: str, mode: Optional[str] = None) -> Dict[str, Any]:
+        except Exception as e:
+            logger.error(f"Erro na inferência local Ollama: {e}", exc_info=True)
+            return self._fallback_data(process_num, str(e))
+
+    def analyze(self, context: str, process_num: str, mode: Optional[str] = None, pre_meta: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """Entrypoint unificado com suporte obrigatório a pre_meta em ambos os modos."""
         exec_mode = mode or os.getenv("EXECUTION_MODE", "production").lower()
         if exec_mode in ("test", "openrouter"):
-            return self.analyze_openrouter(context, process_num)
-        return self.analyze_local(context, process_num)
+            return self.analyze_openrouter(context, process_num, pre_meta=pre_meta)
+        return self.analyze_local(context, process_num, pre_meta=pre_meta)
 
     def _fallback_data(self, process_num: str, error_msg: str) -> Dict[str, Any]:
         fallback = FichaParametrizacaoSchema(
