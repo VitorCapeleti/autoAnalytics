@@ -52,18 +52,15 @@ class HybridRAG:
         self, 
         segmented_files: List[Dict[str, Any]], 
         chunk_char_size: int = 1200, 
-        chunk_overlap: int = 200
+        chunk_overlap: int = 150
     ) -> None:
-        """
-        Fatia e indexa exclusivamente peças DECISÓRIAS e CONTRATUAIS.
-        Aplica Bypass de BERT obrigatório em anexos tabulares.
-        """
+        """Indexa ESTRITAMENTE peças decisórias (Sentença, Acórdão, Embargos)."""
         self.chunks = []
         
-        # Filtra documentos elegíveis (descarta TABULARES do índice RAG)
+        # Filtro estrito: Apenas peças decisórias entram no RAG do Analista
         valid_pieces = [
             f for f in segmented_files 
-            if f.get("category") in ("decisorio", "contratual")
+            if f.get("category") == "decisorio"
         ]
 
         for piece in valid_pieces:
@@ -79,10 +76,7 @@ class HybridRAG:
                     if not page_text:
                         continue
 
-                    # Folha absoluta no PDF master do processo
                     fls_real = piece["fls_inicio"] + page_idx
-
-                    # Chunking via janela deslizante com sobreposição (evita quebra de sentenças)
                     start_char = 0
                     text_len = len(page_text)
 
@@ -90,14 +84,12 @@ class HybridRAG:
                         end_char = min(start_char + chunk_char_size, text_len)
                         chunk_text = page_text[start_char:end_char].strip()
 
-                        if len(chunk_text) > 80:  # Descarta fragmentos ruidosos
+                        if len(chunk_text) > 80:
                             self.chunks.append({
                                 "text": chunk_text,
                                 "peca_titulo": piece["title"],
-                                "categoria": piece["category"],
                                 "fls": fls_real,
                                 "pje_id": piece["pje_id"],
-                                "data": piece["data"],
                                 "chunk_id": f"{piece['pje_id']}_fls{fls_real}_{start_char}"
                             })
 
@@ -105,29 +97,17 @@ class HybridRAG:
 
                 doc.close()
             except Exception as e:
-                logger.error(f"Falha ao fatiar peça {path}: {e}")
+                logger.error(f"Falha ao fatiar peça decisória {path}: {e}")
 
         if not self.chunks:
-            logger.warning("Nenhum chunk válido extraído para o índice.")
+            logger.warning("Nenhum chunk decisório extraído para o índice.")
             return
 
-        # 1. Indexação Léxica (BM25)
         tokenized_corpus = [chunk["text"].lower().split() for chunk in self.chunks]
         self.bm25_index = BM25Okapi(tokenized_corpus)
 
-        # 2. Indexação Semântica (Dense Vectors)
-        corpus_texts = [
-            f"Peça: {c['peca_titulo']} | Conteúdo: {c['text']}" 
-            for c in self.chunks
-        ]
-        self.embeddings_index = self.encoder.encode(
-            corpus_texts, 
-            convert_to_numpy=True, 
-            show_progress_bar=False, 
-            batch_size=32
-        )
-        
-        logger.info(f"Índice RAG consolidado: {len(self.chunks)} chunks mapeados com rastreabilidade total.")
+        corpus_texts = [f"Peça: {c['peca_titulo']} | Texto: {c['text']}" for c in self.chunks]
+        self.embeddings_index = self.encoder.encode(corpus_texts, convert_to_numpy=True, batch_size=32)
 
     def search(self, query: str, top_k: int = 4) -> List[Dict[str, Any]]:
         """Busca híbrida com fusão recíproca de ranking (RRF)."""
@@ -155,20 +135,17 @@ class HybridRAG:
         return [self.chunks[idx] for idx in final_ranks[:top_k]]
 
     def extract_thematic_context(self) -> str:
-        """
-        Recupera o núcleo decisório contínuo (Dispositivo integral)
-        e aprofunda a mineração semântica com top_k expandido.
-        """
+        """Recupera seletivamente chunks decisórios sem inflar o contexto."""
         selected_chunks: Dict[str, Dict[str, Any]] = {}
 
-        # 1. Âncoras do Dispositivo e Conclusão (Prioridade Máxima)
+        # 1. Busca os chunks que contêm o dispositivo sentencial
         for c in self.chunks:
-            upper_text = c["text"].upper()
-            if any(term in upper_text for term in ["DISPOSITIVO", "POSTO ISSO", "PELO EXPOSTO", "ANTE O EXPOSTO", "III - CONCLUS"]):
+            up = c["text"].upper()
+            if any(term in up for term in ["DISPOSITIVO", "POSTO ISSO", "PELO EXPOSTO", "JULGO PROCEDENTE", "CONDENO A RECLAMADA"]):
                 selected_chunks[c["chunk_id"]] = c
 
-        # 2. Consultas Aprofundadas por Eixo de Liquidação
-        targeted_queries = [
+        # 2. Consultas semânticas focadas em parâmetros de liquidação
+        queries = [
             # Mérito e Deferimentos
             "acolho julgo procedente em parte condenar pagamento horas extras intervalo adicional",
             # Base de Cálculo, Divisor e Reflexos (Profundidade)
@@ -179,21 +156,18 @@ class HybridRAG:
             "correção monetária índice IPCA-E taxa SELIC ADC 58 juros de mora honorários sucumbenciais periciais"
         ]
 
-        for query in targeted_queries:
-            results = self.search(query=query, top_k=4)  # Expandido de 2 para 4
+        for q in queries:
+            results = self.search(query=q, top_k=2)
             for res in results:
-                cid = res["chunk_id"]
-                if cid not in selected_chunks:
-                    selected_chunks[cid] = res
+                if res["chunk_id"] not in selected_chunks:
+                    selected_chunks[res["chunk_id"]] = res
 
-        # 3. Montagem do Bloco Estruturado
-        context_blocks = []
-        for c in selected_chunks.values():
-            block = (
-                f'<documento peca="{c["peca_titulo"]}" id="{c["pje_id"]}" fls="{c["fls"]}">\n'
-                f'{c["text"]}\n'
-                f'</documento>'
-            )
-            context_blocks.append(block)
+        # Limita estritamente a 6 blocos (~2.000 tokens) para respeitar o context budget
+        blocks = []
+        for c in list(selected_chunks.values())[:6]:
+            blocks.append(f'<decisao fls="{c["fls"]}">\n{c["text"]}\n</decisao>')
 
-        return "\n\n".join(context_blocks)
+        return "\n\n".join(blocks)
+
+
+    

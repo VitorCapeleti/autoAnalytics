@@ -33,13 +33,13 @@ class AnalystAgent:
     @property
     def _system_prompt(self) -> str:
         return (
-            "Você é um Analista Perito Calculista Judicial Trabalhista de alta precisão.\n"
-            "Analise os autos contidos nas tags <documento> e preencha o schema JSON.\n\n"
-            "DIRETRIZES TÉCNICAS E PERFORMANCE:\n"
-            "1. RESPOSTAS TELEGRÁFICAS: Preencha cada campo de forma estritamente técnica, objetiva e curta. Não escreva explicações, justificativas ou preâmbulos.\n"
-            "2. REGRA DE PROCEDÊNCIA: Preencha a lista 'verbas_deferidas' EXCLUSIVAMENTE com títulos acolhidos no DISPOSITIVO judicial. Ignore pedidos julgados improcedentes ou meras alegações da inicial.\n"
-            "3. RASTREABILIDADE: Utilize os atributos de 'peca', 'id' e 'fls' das tags para preencher 'decisoes_fundamentadoras' e 'documentos_utilizados'.\n"
-            "4. DETERMINISMO: NUNCA use aspas duplas (\") no valor das strings; use aspas simples (')."
+            "Você é um Auditor Pericial Contábil da Justiça do Trabalho.\n"
+            "Sua única função é preencher o schema JSON com base ESTRITAMENTE no texto fornecido.\n\n"
+            "REGRAS DE CONDUTA ABSOLUTAS:\n"
+            "1. PROIBIDO INVENTAR OU DEDUZIR: Se um dado não constar expressamente no texto, preencha o campo com 'Não consta dos autos'.\n"
+            "2. VERBAS DEFERIDAS: Extraia EXCLUSIVAMENTE verbas em que o juiz expressamente escreveu 'ACOLHO', 'CONDENO' ou 'JULGO PROCEDENTE' no DISPOSITIVO. Ignore pedidos rejeitados ou indeferidos.\n"
+            "3. NÃO CRIE PEDIDOS DA INICIAL: Apenas registre condenações impostas na decisão judicial.\n"
+            "4. SEJA TELEGRÁFICO: Responda em frases curtas e objetivas, sem explicações discursivas."
         )
 
     # =========================================================================
@@ -170,45 +170,44 @@ class AnalystAgent:
         return self._unwrap_root_dict(parsed)
 
     def _build_context_with_preamble(self, context: str, process_num: str, pre_meta: Optional[Dict[str, str]]) -> str:
-        """Padroniza a injeção de metadados cadastrais e relatório para qualquer LLM."""
         meta = pre_meta or {}
-        bloco_cadastral = (
-            f"<metadados_obrigatorios>\n"
-            f"Numero: {meta.get('numero_processo', process_num)}\n"
-            f"Reclamante: {meta.get('reclamante', 'N/A')}\n"
-            f"Reclamada: {meta.get('reclamada', 'N/A')}\n"
-            f"Vara/TRT: {meta.get('vara_trt', 'N/A')}\n"
-            f"Data Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n"
-            f"</metadados_obrigatorios>\n\n"
-            f"<relatorio_sentenca_fatos>\n"
-            f"{meta.get('relatorio_contratual', '')}\n"
-            f"</relatorio_sentenca_fatos>"
-        )
+        # O modelo recebe os dados já consolidados para não tentar adivinhar
         return (
-            f"PROCESSO PJe: {process_num}\n\n"
-            f"{bloco_cadastral}\n\n"
-            f"=== DECISÕES E DISPOSITIVO (RAG) ===\n\n"
-            f"{context}\n\n"
-            f"Preencha estritamente a Ficha de Parametrização no schema solicitado."
+            f"IDENTIFICADOR DA CAUSA:\n"
+            f"Processo: {meta.get('numero_processo', process_num)}\n"
+            f"Partes: {meta.get('reclamante', 'N/A')} vs {meta.get('reclamada', 'N/A')}\n"
+            f"Juízo: {meta.get('vara_trt', 'N/A')}\n"
+            f"Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n\n"
+            f"<relatorio_dos_fatos>\n"
+            f"{meta.get('relatorio_fatos', '')}\n"
+            f"</relatorio_dos_fatos>\n\n"
+            f"<dispositivo_e_fundamentacao_judicial>\n"
+            f"{context}\n"
+            f"</dispositivo_e_fundamentacao_judicial>\n\n"
+            f"Preencha o schema JSON com base estrita no dispositivo acima."
         )
     def _apply_post_processing(self, data: Dict[str, Any], pre_meta: Optional[Dict[str, str]]) -> Dict[str, Any]:
         """
-        Garante simetria total entre local e remoto:
-        1. Mescla determinística de metadados cadastrais omitidos pela LLM.
-        2. Aplicação da regra de negócio de acionamento do TypistAgent.
+        SOBERANIA DO PYTHON: Sobrescreve incondicionalmente os dados cadastrais.
+        A LLM não tem permissão de alterar o número, vara ou partes do processo.
         """
         meta = pre_meta or {}
         id_data = data.setdefault("identificacao", {})
 
-        # Pós-validação cadastral defensiva
-        campos_cadastrais = ["numero_processo", "reclamante", "reclamada", "vara_trt", "data_ajuizamento"]
-        for key in campos_cadastrais:
-            val_atual = id_data.get(key)
-            val_harvester = meta.get(key)
-            if (val_atual in ("N/A", "", None) or not str(val_atual).strip()) and val_harvester not in ("N/A", "", None):
-                id_data[key] = val_harvester
+        # Injeção determinística inegociável
+        if meta.get("numero_processo"):
+            id_data["numero_processo"] = meta["numero_processo"]
+        if meta.get("vara_trt") and meta["vara_trt"] != "N/A":
+            id_data["vara_trt"] = meta["vara_trt"]
+        if meta.get("reclamante") and meta["reclamante"] != "N/A":
+            id_data["reclamante"] = meta["reclamante"]
+        if meta.get("reclamada") and meta["reclamada"] != "N/A":
+            id_data["reclamada"] = meta["reclamada"]
+        if meta.get("data_ajuizamento") and meta["data_ajuizamento"] != "N/A":
+            id_data["data_ajuizamento"] = meta["data_ajuizamento"]
+        
+        id_data["fase_processual"] = "Liquidação de Sentença"
 
-        # Regra de negócio de jornada/liquidação
         return self._enforce_business_rules(data)
 
     # =========================================================================
@@ -315,6 +314,7 @@ class AnalystAgent:
         user_prompt = self._build_context_with_preamble(context, process_num, pre_meta)
 
         try:
+            # Opções rigorosamente calibradas para deter alucinações no Qwen 14B
             response = self.ollama_client.chat(
                 model=self.ollama_model,
                 messages=[
@@ -325,18 +325,15 @@ class AnalystAgent:
                 options={
                     "temperature": 0.1,
                     "top_p": 0.1,
+                    "repeat_penalty": 1.15,
                     "num_ctx": 8192,
-                    "num_predict": 2048
+                    "num_predict": 1500
                 }
             )
             raw = response['message']['content']
             parsed = FichaParametrizacaoSchema.model_validate_json(raw)
             data = parsed.model_dump()
             return self._apply_post_processing(data, pre_meta)
-
-        except Exception as e:
-            logger.error(f"Erro na inferência local Ollama: {e}", exc_info=True)
-            return self._fallback_data(process_num, str(e))
 
         except Exception as e:
             logger.error(f"Erro na inferência local Ollama: {e}", exc_info=True)

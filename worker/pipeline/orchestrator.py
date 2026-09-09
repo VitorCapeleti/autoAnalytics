@@ -58,100 +58,81 @@ class PipelineOrchestrator:
                 time.sleep(3)
 
     def _process_document(self, process_num: str, object_key: str) -> None:
-        """Fluxo integrado de extração, RAG, inferência analítica e digitação contábil."""
         local_pdf_path = self.tmp_dir / f"{process_num}.pdf"
         process_work_dir = self.tmp_dir / process_num
         s3_base_prefix = f"processo_{process_num}"
 
         try:
             process_work_dir.mkdir(parents=True, exist_ok=True)
-
-            # 1. Download do PDF master dos autos a partir do S3
-            logger.info(f"Baixando {object_key} do MinIO...")
             self.storage.download_file(object_key, local_pdf_path)
 
-            # 2. Segmentação por TOC / Fallback Geométrico com metadados do PJe
+            # 1. Segmentação
             segments: List[Dict[str, Any]] = self.segmenter.segment_by_toc(local_pdf_path, process_work_dir)
             if not segments:
-                raise ValueError(f"Segmentação vazia: nenhuma peça válida extraída de {process_num}.")
+                raise ValueError(f"Segmentação vazia para o processo {process_num}.")
 
-            # Localiza a peça decisória principal (Sentença) para captura do relatório de fatos
+            # 2. Localiza peças decisórias principais
             sentenca_path: Optional[str] = None
             for s in segments:
                 if s.get("category") == DocumentCategory.DECISORIO.value and "sentenca" in s["title"].lower():
                     sentenca_path = s["path"]
                     break
 
-            # 3. Extração Determinística de Metadados Cadastrais (Capa dos Autos + Sentença)
-            logger.info("Executando extração determinística de metadados cadastrais...")
-            pre_metadata = PreambleHarvester.harvest(str(local_pdf_path), sentenca_path)
+            # 3. Metadados Determinísticos (Python Puro: Capa + Sentença)
+            pre_metadata = PreambleHarvester.harvest(
+                doc_path=str(local_pdf_path), 
+                process_num=process_num, 
+                sentenca_path=sentenca_path
+            )
 
-            sentenca_continua = ""
+            # 4. Extração Contínua do Dispositivo da Sentença (Últimas 4 páginas da Sentença)
+            sentenca_dispositivo = ""
             if sentenca_path and Path(sentenca_path).exists():
                 try:
                     doc_sent = fitz.open(sentenca_path)
-                    # Lê os últimos 60% da sentença (onde ficam mérito, liquidação e dispositivo)
                     total_p = len(doc_sent)
-                    start_p = max(0, int(total_p * 0.35))
+                    # Pega no máximo as 4 últimas páginas onde residem o mérito final e o dispositivo
+                    start_p = max(0, total_p - 4)
                     for p_no in range(start_p, total_p):
-                        sentenca_continua += doc_sent[p_no].get_text("text") + "\n"
+                        sentenca_dispositivo += doc_sent[p_no].get_text("text") + "\n"
                     doc_sent.close()
-                    # Limita a 8.000 caracteres para manter a janela de contexto segura
-                    sentenca_continua = sentenca_continua[-8000:].strip()
+                    sentenca_dispositivo = sentenca_dispositivo[-6000:].strip()
                 except Exception as e:
-                    logger.error(f"Erro ao extrair fluxo contínuo da sentença: {e}")
+                    logger.error(f"Erro ao extrair dispositivo da sentença: {e}")
 
-            # Fallback de preâmbulo textual diretamente pelo segmenter se necessário
-            doc_master = fitz.open(str(local_pdf_path))
-            preambulo_texto = self.segmenter.extract_preamble_metadata(doc_master)
-            doc_master.close()
-
-            # 4. Indexação RAG Híbrido (Exclusivo para DECISÓRIO e CONTRATUAL - Bypass de BERT em TABULARES)
-            logger.info("Indexando peças processuais no RAG Híbrido (BM25 + MiniLM)...")
+            # 5. RAG Híbrido focado (Acórdãos e decisões acessórias)
             self.rag.build_index(segments)
             context_rag = self.rag.extract_thematic_context()
 
-            # Contexto Consolidado de Alta Densidade
-            context = (
-                f"{preambulo_texto}\n\n"
-                f"<sentenca_merito_dispositivo>\n{sentenca_continua}\n</sentenca_merito_dispositivo>\n\n"
-                f"=== EIXOS COMPLEMENTARES (RAG HÍBRIDO) ===\n\n{context_rag}"
+            # Monta o contexto final compacto: ~3.000 tokens no total (Zero estouro de VRAM)
+            context_final = (
+                f"<dispositivo_sentenca>\n{sentenca_dispositivo}\n</dispositivo_sentenca>\n\n"
+                f"<decisoes_recursais_e_complementares>\n{context_rag}\n</decisoes_recursais_e_complementares>"
             )
-            if not context.strip():
-                logger.warning(f"Contexto RAG vazio para {process_num}. Acionando fallback textual básico.")
-                context = f"Não foi possível extrair fundamentação jurídica via RAG para o processo {process_num}."
 
-            # 5. Agente Analista: Inferência e Geração do Resumo (.docx)
-            logger.info(f"Acionando AnalystAgent ({self.execution_mode})...")
+            # 6. Agente Analista
+            logger.info(f"Acionando AnalystAgent ({self.execution_mode}) com contexto enxuto...")
             analysis_data = self.analyst.analyze(
-                context=context, 
+                context=context_final, 
                 process_num=process_num, 
                 mode=self.execution_mode,
                 pre_meta=pre_metadata
             )
 
-            # Geração e persistência do documento corporativo
+            # 7. Relatório e Typist
             report_path = self.analyst.generate_report(analysis_data, process_num, process_work_dir)
             self.storage.upload_file(f"{s3_base_prefix}/{report_path.name}", report_path)
-            logger.info(f"Relatório persistido com sucesso: {s3_base_prefix}/{report_path.name}")
 
-            # 6. Agente Digitador: Bypass de BERT para Dados Tabulares (Acionamento Condicional)
             if analysis_data.get("requer_digitacao"):
-                logger.info(f"Processo {process_num} requer apuração contábil. Acionando TypistAgent...")
                 self._execute_typist_flow(segments, process_num, process_work_dir, s3_base_prefix)
-            else:
-                logger.info(f"Processo {process_num} não demanda liquidação de frequência/ponto.")
 
-            # 7. Atualização de Estado Transacional no Banco
             self.repo.update_status(process_num, "CONCLUIDO")
-            logger.info(f"[JOB SUCCESS] Processo {process_num} finalizado e persistido em /{s3_base_prefix}.")
+            logger.info(f"[JOB SUCCESS] Processo {process_num} finalizado.")
 
         except Exception as e:
-            logger.error(f"[JOB FAILED] Falha no processamento de {process_num}: {e}", exc_info=True)
+            logger.error(f"[JOB FAILED] Falha no processo {process_num}: {e}", exc_info=True)
             self.repo.update_status(process_num, "ERRO_LLM")
-
         finally:
-            # Higienização obrigatória de disco local temporário (Zero resíduo entre jobs)
             local_pdf_path.unlink(missing_ok=True)
             if process_work_dir.exists():
                 shutil.rmtree(process_work_dir, ignore_errors=True)

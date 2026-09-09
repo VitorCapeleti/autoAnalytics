@@ -9,80 +9,90 @@ logger = logging.getLogger(__name__)
 class PreambleHarvester:
     """Extrai deterministamente dados cadastrais do preâmbulo do PJe e da Sentença."""
 
-    CNJ_PATTERN = re.compile(r'\b(\d{7}[-_.]?\d{2}[-_.]?\d{4}[-_.]?\d[-_.]?\d{2}[-_.]?\d{4})\b')
-    VARA_PATTERN = re.compile(r'(?i)(?:\d+ª\s+)?VARA\s+DO\s+TRABALHO(?:\s+DE\s+[\w\s\-/]+|\s*-\s*[\w\s\-/]+)')
-    TRT_PATTERN = re.compile(r'(?i)TRIBUNAL\s+REGIONAL\s+DO\s+TRABALHO(?:\s+DA\s+\d+ª\s+REGI[AÃ]O)?')
-    AUTUACAO_PATTERN = re.compile(r'(?i)(?:distribui[cç][aã]o|autua[cç][aã]o|ajuizamento|data de juntada)[:\s]+(\d{2}/\d{2}/\d{4})')
-    
-    RECLAMANTE_PATTERN = re.compile(r'(?i)(?:RECLAMANTE|AUTOR(?:A)?|EXEQUENTE)[:\s]+([^\n\r,;]+)')
-    RECLAMADA_PATTERN = re.compile(r'(?i)(?:RECLAMAD[AO]|R[EÉ]U|EXECUTAD[AO])[:\s]+([^\n\r,;]+)')
+    TRT_MAP = {
+        "01": "TRT da 1ª Região (RJ)", "02": "TRT da 2ª Região (SP)", "03": "TRT da 3ª Região (MG)",
+        "04": "TRT da 4ª Região (RS)", "05": "TRT da 5ª Região (BA)", "06": "TRT da 6ª Região (PE)",
+        "07": "TRT da 7ª Região (CE)", "08": "TRT da 8ª Região (PA/AP)", "09": "TRT da 9ª Região (PR)",
+        "10": "TRT da 10ª Região (DF/TO)", "11": "TRT da 11ª Região (AM/RR)", "12": "TRT da 12ª Região (SC)",
+        "13": "TRT da 13ª Região (PB)", "14": "TRT da 14ª Região (RO/AC)", "15": "TRT da 15ª Região (Campinas/SP)",
+        "16": "TRT da 16ª Região (MA)", "17": "TRT da 17ª Região (ES)", "18": "TRT da 18ª Região (GO)",
+        "19": "TRT da 19ª Região (AL)", "20": "TRT da 20ª Região (SE)", "21": "TRT da 21ª Região (RN)",
+        "22": "TRT da 22ª Região (PI)", "23": "TRT da 23ª Região (MT)", "24": "TRT da 24ª Região (MS)"
+    }
+
+    @staticmethod
+    def format_cnj(clean_num: str) -> str:
+        """Aplica máscara CNJ: NNNNNNN-DD.AAAA.J.TR.OOOO."""
+        digits = "".join(re.findall(r'\d+', clean_num))
+        if len(digits) == 20:
+            return f"{digits[:7]}-{digits[7:9]}.{digits[9:13]}.{digits[13:14]}.{digits[14:16]}.{digits[16:20]}"
+        return clean_num
 
     @classmethod
-    def harvest(cls, doc_path: str, sentenca_path: Optional[str] = None) -> Dict[str, str]:
-        metadata = {
-            "numero_processo": "N/A",
-            "vara_trt": "N/A",
+    def harvest(cls, doc_path: str, process_num: str, sentenca_path: Optional[str] = None) -> Dict[str, str]:
+        cnj_formatado = cls.format_cnj(process_num)
+        
+        # Deriva o TRT matematicamente pelos dígitos 15 e 16 do CNJ
+        trt_str = "Justiça do Trabalho"
+        clean_digits = "".join(re.findall(r'\d+', process_num))
+        if len(clean_digits) == 20 and clean_digits[13] == "5":
+            cod_trt = clean_digits[14:16]
+            trt_str = cls.TRT_MAP.get(cod_trt, f"TRT da {int(cod_trt)}ª Região")
+
+        meta = {
+            "numero_processo": cnj_formatado,
+            "vara_trt": trt_str,
             "data_ajuizamento": "N/A",
             "reclamante": "N/A",
             "reclamada": "N/A",
-            "relatorio_contratual": ""
+            "relatorio_fatos": ""
         }
 
-        # 1. Varre os primeiros blocos do PDF Master (Autuação / Petição Inicial)
+        # 1. Varredura da capa oficial do PJe
         try:
-            doc_master = fitz.open(doc_path)
-            header_text = ""
-            for i in range(min(3, len(doc_master))):
-                header_text += doc_master[i].get_text("text") + "\n"
-            doc_master.close()
+            doc = fitz.open(doc_path)
+            capa_text = ""
+            for i in range(min(2, len(doc))):
+                capa_text += doc[i].get_text("text") + "\n"
+            doc.close()
 
-            cls._extract_fields_from_text(header_text, metadata)
+            # Captura de Vara / Órgão Julgador
+            vara_match = re.search(r'(?i)(?:órgão julgador|juízo|vara|local)[\s:]+([^\n\r,]+vara[^\n\r,]+|(?:\d+ª\s+)?vara\s+do\s+trabalho[^\n\r]+)', capa_text)
+            if vara_match:
+                meta["vara_trt"] = f"{vara_match.group(1).strip()} / {trt_str}"
+            else:
+                simples_vara = re.search(r'(?i)((?:\d+ª\s+)?VARA\s+DO\s+TRABALHO[^\n\r]+)', capa_text)
+                if simples_vara:
+                    meta["vara_trt"] = f"{simples_vara.group(1).strip()} / {trt_str}"
+
+            # Captura de Data de Distribuição / Ajuizamento
+            dt_match = re.search(r'(?i)(?:distribui[cç][aã]o|autua[cç][aã]o|ajuizamento|data)[:\s]+(\d{2}/\d{2}/\d{4})', capa_text)
+            if dt_match:
+                meta["data_ajuizamento"] = dt_match.group(1)
+
+            # Partes (Reclamante e Reclamada)
+            rec_m = re.search(r'(?i)(?:AUTOR|RECLAMANTE|EXEQUENTE)[:\s]+([^\n\r,;]{3,80})', capa_text)
+            if rec_m:
+                meta["reclamante"] = rec_m.group(1).strip()
+
+            reu_m = re.search(r'(?i)(?:R[EÉ]U|RECLAMAD[AO]|EXECUTAD[AO])[:\s]+([^\n\r,;]{3,80})', capa_text)
+            if reu_m:
+                meta["reclamada"] = reu_m.group(1).strip()
+
         except Exception as e:
-            logger.error(f"Erro ao extrair metadados da capa: {e}")
+            logger.error(f"PreambleHarvester: Erro na leitura da capa: {e}")
 
-        # 2. Varre a Sentença (se disponível): extrai cabeçalho judicial e relatório
+        # 2. Varredura do Relatório da Sentença (Admissão, Demissão e Salário)
         if sentenca_path:
             try:
-                doc_sentenca = fitz.open(sentenca_path)
-                sentenca_header = ""
-                # Lê até as duas primeiras páginas da sentença (onde fica o Relatório dos Fatos)
-                for i in range(min(2, len(doc_sentenca))):
-                    sentenca_header += doc_sentenca[i].get_text("text") + "\n"
-                doc_sentenca.close()
-
-                cls._extract_fields_from_text(sentenca_header, metadata)
-                metadata["relatorio_contratual"] = sentenca_header[:3500].strip()
+                doc_sent = fitz.open(sentenca_path)
+                relatorio = ""
+                # O relatório dos fatos está sempre nas 2 primeiras páginas da sentença
+                for i in range(min(2, len(doc_sent))):
+                    relatorio += doc_sent[i].get_text("text") + "\n"
+                doc_sent.close()
+                meta["relatorio_fatos"] = relatorio[:2500].strip()
             except Exception as e:
-                logger.error(f"Erro ao extrair relatório da sentença: {e}")
+                logger.error(f"PreambleHarvester: Erro no relatório da sentença: {e}")
 
-        return metadata
-
-    @classmethod
-    def _extract_fields_from_text(cls, text: str, meta: Dict[str, str]) -> None:
-        if meta["numero_processo"] == "N/A":
-            m = cls.CNJ_PATTERN.search(text)
-            if m:
-                meta["numero_processo"] = m.group(1).replace("_", "-")
-
-        if meta["vara_trt"] == "N/A":
-            vara = cls.VARA_PATTERN.search(text)
-            trt = cls.TRT_PATTERN.search(text)
-            vara_str = vara.group(0).strip() if vara else ""
-            trt_str = trt.group(0).strip() if trt else ""
-            if vara_str or trt_str:
-                meta["vara_trt"] = f"{vara_str} / {trt_str}".strip(" /")
-
-        if meta["data_ajuizamento"] == "N/A":
-            m = cls.AUTUACAO_PATTERN.search(text)
-            if m:
-                meta["data_ajuizamento"] = m.group(1)
-
-        if meta["reclamante"] == "N/A":
-            m = cls.RECLAMANTE_PATTERN.search(text)
-            if m:
-                meta["reclamante"] = m.group(1).strip()
-
-        if meta["reclamada"] == "N/A":
-            m = cls.RECLAMADA_PATTERN.search(text)
-            if m:
-                meta["reclamada"] = m.group(1).strip()
+        return meta
