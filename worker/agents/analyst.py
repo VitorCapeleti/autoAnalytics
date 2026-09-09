@@ -37,9 +37,10 @@ class AnalystAgent:
             "Sua única função é preencher o schema JSON com base ESTRITAMENTE no texto fornecido.\n\n"
             "REGRAS DE CONDUTA ABSOLUTAS:\n"
             "1. PROIBIDO INVENTAR OU DEDUZIR: Se um dado não constar expressamente no texto, preencha o campo com 'Não consta dos autos'.\n"
-            "2. VERBAS DEFERIDAS: Extraia EXCLUSIVAMENTE verbas em que o juiz expressamente escreveu 'ACOLHO', 'CONDENO' ou 'JULGO PROCEDENTE' no DISPOSITIVO. Ignore pedidos rejeitados ou indeferidos.\n"
-            "3. NÃO CRIE PEDIDOS DA INICIAL: Apenas registre condenações impostas na decisão judicial.\n"
-            "4. SEJA TELEGRÁFICO: Responda em frases curtas e objetivas, sem explicações discursivas."
+            "2. CONCISÃO ABSOLUTA: Seja direto e sintetize cada comando judicial em frases curtas. NÃO transcreva parágrafos inteiros da fundamentação.\n"
+            "3. VERBAS: Registre APENAS verbas acolhidas/procedentes. Ignore pedidos indeferidos.\n"
+            "4. RASTREABILIDADE: Indique os IDs das peças nos campos correspondentes.\n"
+            "5. SEGURANÇA: NUNCA use aspas duplas (\") dentro dos textos de resposta; use aspas simples (')."
         )
 
     # =========================================================================
@@ -323,7 +324,7 @@ class AnalystAgent:
                 ],
                 format=FichaParametrizacaoSchema.model_json_schema(),
                 options={
-                    "temperature": 0.1,
+                    "temperature": 0.0,
                     "top_p": 0.1,
                     "repeat_penalty": 1.15,
                     "num_ctx": 8192,
