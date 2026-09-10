@@ -26,6 +26,7 @@ class PdfSegmenter:
         DocumentCategory.CONTRATUAL: [
             "peticao inicial", "contestacao", "contrato de trabalho", "ctps",
             # Dados financeiros/salariais indexados no RAG para o Analista:
+            "aditamento", "ficha de registro", "registro de empregado", "livro de registro",
             "trct", "termo de rescisao", "ficha financeira", "fichas financeiras",
             "ficha de pagamento", "historico salarial", "historico de remuneracao",
             "evolucao salarial", "folha de pagamento", "folha salarial", "holerite",

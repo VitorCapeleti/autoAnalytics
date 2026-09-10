@@ -96,3 +96,39 @@ class PreambleHarvester:
                 logger.error(f"PreambleHarvester: Erro no relatório da sentença: {e}")
 
         return meta
+
+    @classmethod
+    def detect_fase_processual(cls, toc_titles: list[str]) -> str:
+        """
+        Analisa os últimos atos do sumário (ordem cronológica reversa)
+        para determinar a fase processual real do processo no PJe.
+        """
+        # Varre do ato mais recente para o mais antigo
+        titulos_rev = [t.lower().strip() for t in reversed(toc_titles)]
+
+        for t in titulos_rev[:10]:
+            # 1. Fase Recursal
+            if any(k in t for k in ["acordao", "acórdão"]):
+                return "Fase Recursal (Acórdão Proferido no TRT)"
+            if any(k in t for k in ["recurso ordinario", "recurso ordinário", "contrarraz"]):
+                return "Fase Recursal (Pendente de Julgamento de RO)"
+            if any(k in t for k in ["agravo de peticao", "agravo de petição"]):
+                return "Execução (Agravo de Petição Pendente)"
+
+            # 2. Liquidação e Cumprimento de Sentença
+            if any(k in t for k in ["pericia contabil", "perícia contábil", "laudo pericial"]):
+                return "Liquidação de Sentença (Perícia Contábil)"
+            if any(k in t for k in ["homologacao de calculos", "homologação de cálculos", "decisao de liquidacao"]):
+                return "Execução / Cumprimento de Sentença"
+            if any(k in t for k in ["calculos", "cálculos", "impugnacao aos calculos"]):
+                return "Liquidação de Sentença"
+
+            # 3. Fase de Conhecimento (1º Grau)
+            if any(k in t for k in ["embargos de declaracao", "embargos de declaração"]):
+                return "Fase de Conhecimento (Pendente de Sentença de Embargos)"
+            if any(k in t for k in ["sentenca", "sentença"]):
+                return "Fase de Conhecimento (Sentença Proferida - Não Transitada)"
+            if any(k in t for k in ["razoes finais", "razões finais", "audiencia", "audiência"]):
+                return "Fase de Conhecimento (Instrução Encerrada)"
+
+        return "Fase de Conhecimento"

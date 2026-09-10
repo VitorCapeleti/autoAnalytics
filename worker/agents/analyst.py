@@ -33,14 +33,13 @@ class AnalystAgent:
     @property
     def _system_prompt(self) -> str:
         return (
-            "Você é um Auditor Pericial Contábil da Justiça do Trabalho.\n"
-            "Sua única função é preencher o schema JSON com base ESTRITAMENTE no texto fornecido.\n\n"
-            "REGRAS DE CONDUTA ABSOLUTAS:\n"
-            "1. PROIBIDO INVENTAR OU DEDUZIR: Se um dado não constar expressamente no texto, preencha o campo com 'Não consta dos autos'.\n"
-            "2. CONCISÃO ABSOLUTA: Seja direto e sintetize cada comando judicial em frases curtas. NÃO transcreva parágrafos inteiros da fundamentação.\n"
-            "3. VERBAS: Registre APENAS verbas acolhidas/procedentes. Ignore pedidos indeferidos.\n"
-            "4. RASTREABILIDADE: Indique os IDs das peças nos campos correspondentes.\n"
-            "5. SEGURANÇA: NUNCA use aspas duplas (\") dentro dos textos de resposta; use aspas simples (')."
+            "Você é um Perito Calculista da Justiça do Trabalho encarregado de preencher a Ficha de Parametrização.\n"
+            "Sua análise deve se basear ESTRITAMENTE nos documentos contidos nas tags <sentenca_integral> e <acordaos_e_reformas_recursais>.\n\n"
+            "DIRETRIZES CONTRA ALUCINAÇÃO:\n"
+            "1. REGRA DE PROCEDÊNCIA: Preencha a lista 'verbas_deferidas' SOMENTE com verbas expressamente CONDENADAS ou JULGADAS PROCEDENTES. Se um pedido foi julgado IMPROCEDENTE ou INDEFERIDO na fundamentação, NÃO o inclua na lista.\n"
+            "2. PARÂMETROS REAIS: Extraia a 'base_calculo', 'percentual_quantidade_valor' e 'reflexos_deferidos' diretamente dos capítulos de fundamentação da sentença. Se a decisão não fixar um parâmetro, preencha com 'Critério legal / não especificado'. NUNCA invente reflexos ou percentuais.\n"
+            "3. FIDELIDADE CONTRATUAL: Extraia admissão, demissão e último salário do relatório dos fatos da sentença. Se ausente, preencha 'Não informado nos autos decisórios'.\n"
+            "4. OBJETIVIDADE: Seja telegráfico e direto. Responda apenas com o JSON Schema solicitado."
         )
 
     # =========================================================================
@@ -172,30 +171,21 @@ class AnalystAgent:
 
     def _build_context_with_preamble(self, context: str, process_num: str, pre_meta: Optional[Dict[str, str]]) -> str:
         meta = pre_meta or {}
-        # O modelo recebe os dados já consolidados para não tentar adivinhar
         return (
-            f"IDENTIFICADOR DA CAUSA:\n"
-            f"Processo: {meta.get('numero_processo', process_num)}\n"
-            f"Partes: {meta.get('reclamante', 'N/A')} vs {meta.get('reclamada', 'N/A')}\n"
-            f"Juízo: {meta.get('vara_trt', 'N/A')}\n"
-            f"Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n\n"
-            f"<relatorio_dos_fatos>\n"
-            f"{meta.get('relatorio_fatos', '')}\n"
-            f"</relatorio_dos_fatos>\n\n"
-            f"<dispositivo_e_fundamentacao_judicial>\n"
-            f"{context}\n"
-            f"</dispositivo_e_fundamentacao_judicial>\n\n"
-            f"Preencha o schema JSON com base estrita no dispositivo acima."
+            f"=== DADOS CADASTRAIS DO PROCESSO ===\n"
+            f"Número dos Autos: {meta.get('numero_processo', process_num)}\n"
+            f"Autor / Reclamante: {meta.get('reclamante', 'N/A')}\n"
+            f"Réu / Reclamada: {meta.get('reclamada', 'N/A')}\n"
+            f"Órgão Julgador: {meta.get('vara_trt', 'N/A')}\n"
+            f"Data de Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n\n"
+            f"=== CORPO DA DECISÃO JUDICIAL ===\n"
+            f"{context}\n\n"
+            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado."
         )
     def _apply_post_processing(self, data: Dict[str, Any], pre_meta: Optional[Dict[str, str]]) -> Dict[str, Any]:
-        """
-        SOBERANIA DO PYTHON: Sobrescreve incondicionalmente os dados cadastrais.
-        A LLM não tem permissão de alterar o número, vara ou partes do processo.
-        """
         meta = pre_meta or {}
         id_data = data.setdefault("identificacao", {})
 
-        # Injeção determinística inegociável
         if meta.get("numero_processo"):
             id_data["numero_processo"] = meta["numero_processo"]
         if meta.get("vara_trt") and meta["vara_trt"] != "N/A":
@@ -207,7 +197,7 @@ class AnalystAgent:
         if meta.get("data_ajuizamento") and meta["data_ajuizamento"] != "N/A":
             id_data["data_ajuizamento"] = meta["data_ajuizamento"]
         
-        id_data["fase_processual"] = "Liquidação de Sentença"
+        id_data["fase_processual"] = meta.get("fase_processual", "Fase de Conhecimento")
 
         return self._enforce_business_rules(data)
 
@@ -280,29 +270,24 @@ class AnalystAgent:
     # INFERÊNCIA LOCAL (OLLAMA NA RTX 3060)
     # =========================================================================
     def _enforce_business_rules(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Regra de Negócio Determinística: Elimina 100% das falhas de omissão de digitação
-        sem depender de capacidades inferenciais da LLM.
-        """
+        """Ativação determinística da digitação baseada nas verbas procedentes consolidadas."""
         ponto_keywords = {
-            "hora extra", "horas extras", "sobrejornada", "suplementar",
+            "hora extra", "horas extras", "sobrejornada", "suplementar", "extraordinaria",
             "adicional noturno", "intervalo intrajornada", "intervalo interjornada",
-            "banco de horas", "jornada", "dsr", "repouso semanal", "cartao de ponto"
+            "art. 71", "art. 66", "art. 384", "banco de horas", "cartao de ponto",
+            "espelho de ponto", "jornada", "dsr", "repouso semanal"
         }
 
-        # Analisa se qualquer verba deferida exige confronto com cartões de ponto
         verbas = data.get("verbas_deferidas", [])
         necessita_ponto = False
 
         for vb in verbas:
-            nome = str(vb.get("nome_verba", "")).lower()
-            comando = str(vb.get("comando_decisao", "")).lower()
-            if any(kw in nome or kw in comando for kw in ponto_keywords):
+            texto_verba = f"{vb.get('nome_verba', '')} {vb.get('comando_decisao', '')}".lower()
+            if any(kw in texto_verba for kw in ponto_keywords):
                 necessita_ponto = True
                 break
 
-        # Força o acionamento do TypistAgent se houver procedência em matéria de frequência/jornada
-        data["requer_digitacao"] = data.get("requer_digitacao") or necessita_ponto
+        data["requer_digitacao"] = bool(data.get("requer_digitacao") or necessita_ponto)
         return data
     
     def analyze_local(

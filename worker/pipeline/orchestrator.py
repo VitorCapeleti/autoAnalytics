@@ -64,54 +64,96 @@ class PipelineOrchestrator:
 
         try:
             process_work_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Download do PDF master dos autos do MinIO
+            logger.info(f"Baixando {object_key} do MinIO...")
             self.storage.download_file(object_key, local_pdf_path)
 
-            # 1. Segmentação
+            # 2. Segmentação física por sumário TOC / Fallback Geométrico
             segments: List[Dict[str, Any]] = self.segmenter.segment_by_toc(local_pdf_path, process_work_dir)
             if not segments:
-                raise ValueError(f"Segmentação vazia para o processo {process_num}.")
+                raise ValueError(f"Segmentação vazia: nenhuma peça identificada no processo {process_num}.")
 
-            # 2. Localiza peças decisórias principais
-            sentenca_path: Optional[str] = None
-            for s in segments:
-                if s.get("category") == DocumentCategory.DECISORIO.value and "sentenca" in s["title"].lower():
-                    sentenca_path = s["path"]
+            # 3. Deteção Dinâmica da Fase Processual via análise do sumário
+            todos_titulos = [s.get("title", "") for s in segments]
+            fase_detectada = PreambleHarvester.detect_fase_processual(todos_titulos)
+            logger.info(f"Fase processual identificada para {process_num}: {fase_detectada}")
+
+            # 4. Mapeamento de todas as peças decisórias (Mérito, Embargos e Recursos)
+            decisoes_pecas = [
+                s for s in segments 
+                if s.get("category") == DocumentCategory.DECISORIO.value
+            ]
+
+            # Identifica a Sentença principal para extração de preâmbulo e relatório contratual
+            sentenca_principal_path: Optional[str] = None
+            for dec in decisoes_pecas:
+                tit = dec.get("title", "").lower()
+                if any(k in tit for k in ["sentenca", "sentença", "decisao", "decisão"]) and "embargos" not in tit:
+                    sentenca_principal_path = dec["path"]
                     break
+            
+            # Se não achou com o filtro estrito, pega a primeira peça decisória disponível
+            if not sentenca_principal_path and decisoes_pecas:
+                sentenca_principal_path = decisoes_pecas[0]["path"]
 
-            # 3. Metadados Determinísticos (Python Puro: Capa + Sentença)
+            # 5. Extração Determinística de Metadados (Capa do PJe + Relatório da Sentença)
             pre_metadata = PreambleHarvester.harvest(
                 doc_path=str(local_pdf_path), 
                 process_num=process_num, 
-                sentenca_path=sentenca_path
+                sentenca_path=sentenca_principal_path
             )
+            # Injeta a fase processual calculada a partir do sumário
+            pre_metadata["fase_processual"] = fase_detectada
 
-            # 4. Extração Contínua do Dispositivo da Sentença (Últimas 4 páginas da Sentença)
-            sentenca_dispositivo = ""
-            if sentenca_path and Path(sentenca_path).exists():
+            # 6. Coleta Integral e Encadeada das Decisões Judiciais (Sentença + Embargos)
+            blocos_decisoes = []
+            for dec in decisoes_pecas:
+                doc_path = dec["path"]
+                titulo = dec.get("title", "Decisão").upper()
+                pje_id = dec.get("pje_id", "N/A")
+                data_doc = dec.get("data", "N/A")
+
+                texto_peca = ""
                 try:
-                    doc_sent = fitz.open(sentenca_path)
-                    total_p = len(doc_sent)
-                    # Pega no máximo as 4 últimas páginas onde residem o mérito final e o dispositivo
-                    start_p = max(0, total_p - 4)
-                    for p_no in range(start_p, total_p):
-                        sentenca_dispositivo += doc_sent[p_no].get_text("text") + "\n"
-                    doc_sent.close()
-                    sentenca_dispositivo = sentenca_dispositivo[-6000:].strip()
+                    d = fitz.open(doc_path)
+                    for page in d:
+                        t = page.get_text("text").strip()
+                        if t:
+                            texto_peca += t + "\n"
+                    d.close()
                 except Exception as e:
-                    logger.error(f"Erro ao extrair dispositivo da sentença: {e}")
+                    logger.error(f"Erro ao extrair texto da decisão {titulo} ({doc_path}): {e}")
 
-            # 5. RAG Híbrido focado (Acórdãos e decisões acessórias)
+                if texto_peca.strip():
+                    # Mantém até 12.000 caracteres por decisão para não estourar a janela do Qwen
+                    bloco = (
+                        f"<ato_decisorio titulo='{titulo}' id='{pje_id}' data='{data_doc}'>\n"
+                        f"{texto_peca.strip()[:16000]}\n"
+                        f"</ato_decisorio>"
+                    )
+                    blocos_decisoes.append(bloco)
+
+            contexto_decisoes = "\n\n".join(blocos_decisoes)
+            if not contexto_decisoes.strip():
+                logger.warning(f"Nenhum texto extraído das peças decisórias de {process_num}.")
+                contexto_decisoes = "Decisões não legíveis ou ausentes dos autos."
+
+            # 7. Indexação RAG Híbrido de Suporte (Peças Contratuais, CTPS, Ficha de Registro)
+            logger.info("Indexando acervo probatório no RAG Híbrido para dados contratuais...")
             self.rag.build_index(segments)
-            context_rag = self.rag.extract_thematic_context()
+            contexto_rag = self.rag.extract_thematic_context()
 
-            # Monta o contexto final compacto: ~3.000 tokens no total (Zero estouro de VRAM)
+            # 8. Montagem do Contexto Final Estruturado
             context_final = (
-                f"<dispositivo_sentenca>\n{sentenca_dispositivo}\n</dispositivo_sentenca>\n\n"
-                f"<decisoes_recursais_e_complementares>\n{context_rag}\n</decisoes_recursais_e_complementares>"
+                f"=== ACERVO DECISÓRIO COMPLETO (SENTENÇA E EMBARGOS) ===\n\n"
+                f"{contexto_decisoes}\n\n"
+                f"=== ELEMENTOS COMPLEMENTARES DOS AUTOS (RAG HÍBRIDO) ===\n\n"
+                f"{contexto_rag}"
             )
 
-            # 6. Agente Analista
-            logger.info(f"Acionando AnalystAgent ({self.execution_mode}) com contexto enxuto...")
+            # 9. Agente Analista: Inferência e Geração da Ficha (.docx)
+            logger.info(f"Acionando AnalystAgent ({self.execution_mode})...")
             analysis_data = self.analyst.analyze(
                 context=context_final, 
                 process_num=process_num, 
@@ -119,19 +161,25 @@ class PipelineOrchestrator:
                 pre_meta=pre_metadata
             )
 
-            # 7. Relatório e Typist
             report_path = self.analyst.generate_report(analysis_data, process_num, process_work_dir)
             self.storage.upload_file(f"{s3_base_prefix}/{report_path.name}", report_path)
+            logger.info(f"Relatório persistido com sucesso: {s3_base_prefix}/{report_path.name}")
 
+            # 10. Agente Digitador: Bypass de BERT para Dados Tabulares de Frequência
             if analysis_data.get("requer_digitacao"):
+                logger.info(f"Processo {process_num} requer apuração contábil. Acionando TypistAgent...")
                 self._execute_typist_flow(segments, process_num, process_work_dir, s3_base_prefix)
+            else:
+                logger.info(f"Processo {process_num} não demanda apuração de frequência/ponto.")
 
+            # 11. Conclusão do Job no Banco de Dados
             self.repo.update_status(process_num, "CONCLUIDO")
-            logger.info(f"[JOB SUCCESS] Processo {process_num} finalizado.")
+            logger.info(f"[JOB SUCCESS] Processo {process_num} finalizado e persistido em /{s3_base_prefix}.")
 
         except Exception as e:
-            logger.error(f"[JOB FAILED] Falha no processo {process_num}: {e}", exc_info=True)
+            logger.error(f"[JOB FAILED] Falha crítica no processamento de {process_num}: {e}", exc_info=True)
             self.repo.update_status(process_num, "ERRO_LLM")
+
         finally:
             local_pdf_path.unlink(missing_ok=True)
             if process_work_dir.exists():
