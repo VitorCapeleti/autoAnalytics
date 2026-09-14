@@ -187,7 +187,7 @@ class AnalystAgent:
         linhas_catalogo = []
         if catalogo_pecas:
             for p in catalogo_pecas:
-                linhas_catalogo.append(f"- Documento: '{p['titulo']}' - ID_FLS: 'ID {p['pje_id']} | {p['fls']}'")
+                linhas_catalogo.append(f"- Peça: '{p['titulo']}' - ID_FLS: 'ID {p['pje_id']} | {p['fls']}'")
         bloco_catalogo = "\n".join(linhas_catalogo) if linhas_catalogo else "Não disponível."
 
         return (
@@ -197,11 +197,12 @@ class AnalystAgent:
             f"Réu / Reclamada: {meta.get('reclamada', 'N/A')}\n"
             f"Órgão Julgador: {meta.get('vara_trt', 'N/A')}\n"
             f"Data de Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n\n"
-            f"=== TABELA OFICIAL DE DOCUMENTOS E IDS (USE ESTES DADOS 'documento' EM 'id_referencia' e 'id_fls') ===\n"
+            f"=== TABELA OFICIAL DE PEÇAS E IDENTIFICADORES ===\n"
+            f"Preencha 'documento' com o nome da Peça e 'id_fls' com o ID_FLS correspondente:\n"
             f"{bloco_catalogo}\n\n"
             f"=== CORPO DAS DECISÕES JUDICIAIS ===\n"
             f"{context}\n\n"
-            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado, utilizando rigorosamente o Documento e os IDs e Fls da tabela acima."
+            f"Preencha a Ficha de Parametrização no schema solicitado utilizando rigorosamente os pares de Peça e ID_FLS acima."
         )
     def _apply_post_processing(
         self, 
@@ -234,42 +235,70 @@ class AnalystAgent:
         catalogo_pecas: Optional[List[Dict[str, Any]]]
     ) -> Dict[str, Any]:
         """
-        Garante precisão cirúrgica de IDs e Fls:
-        Se a LLM omitir, errar ou colocar 'N/A', o Python cruza o título da peça
-        com a tabela de segmentação e injeta os identificadores reais do PJe.
+        Garante precisão cirúrgica BIDIRECIONAL:
+        1. Se tem o ID mas faltou o documento -> Preenche o documento pelo ID.
+        2. Se tem o documento mas faltou o ID -> Preenche o ID pelo documento.
+        3. Se o modelo inverteu os campos -> Desinverte automaticamente.
         """
         if not catalogo_pecas:
             return data
 
-        # Helper para buscar melhor correspondência no catálogo
-        def encontrar_peca(termo_busca: str) -> Optional[Dict[str, Any]]:
-            termo = termo_busca.lower().strip()
+        # Helpers de busca
+        def buscar_por_id(texto_id: str) -> Optional[Dict[str, Any]]:
+            if not texto_id:
+                return None
+            texto_limpo = texto_id.lower().replace("id", "").replace(":", "").strip()
             for p in catalogo_pecas:
-                tit = p["titulo"].lower()
-                if termo in tit or tit in termo:
+                pid = p.get("pje_id", "").lower().strip()
+                if pid and (pid in texto_limpo or pid in texto_id.lower()):
                     return p
             return None
 
-        # 1. Reconciliação das Decisões Fundamentadoras (Seção 3)
-        decisoes = data.get("decisoes_fundamentadoras", [])
-        for dec in decisoes:
-            ato = dec.get("ato_processual", "")
-            id_atual = dec.get("id_referencia", "")
+        def buscar_por_titulo(texto_tit: str) -> Optional[Dict[str, Any]]:
+            if not texto_tit or texto_tit.lower() in ("peça processual", "documento", "documento diverso", "n/a", ""):
+                return None
+            t_norm = texto_tit.lower().strip()
+            for p in catalogo_pecas:
+                p_tit = p.get("titulo", "").lower().strip()
+                if t_norm in p_tit or p_tit in t_norm:
+                    return p
+            return None
 
-            # Se o ID está vazio, N/A ou não tem 7 caracteres alfanuméricos
-            if id_atual in ("N/A", "", None) or len(id_atual.strip()) < 6:
-                peca_encontrada = encontrar_peca(ato)
-                if peca_encontrada:
-                    dec["id_referencia"] = f"ID {peca_encontrada['pje_id']} ({peca_encontrada['fls']})"
+        GENERIC_NAMES = {"peça processual", "documento", "documento diverso", "n/a", "", "decisao", "ato"}
 
-        # 2. Reconciliação dos Documentos Utilizados (Seção 6)
+        # 1. Reconciliação em 'decisoes_fundamentadoras' (Seção 3)
+        for dec in data.get("decisoes_fundamentadoras", []):
+            ato = dec.get("ato_processual", "").strip()
+            id_ref = dec.get("id_referencia", "").strip()
+
+            # Caso A: Inversão (o modelo colocou a hash do ID dentro do campo 'ato_processual')
+            if re.search(r'\b[0-9a-f]{7}\b', ato.lower()):
+                peca = buscar_por_id(ato)
+                if peca:
+                    dec["ato_processual"] = peca["titulo"]
+                    dec["id_referencia"] = f"ID {peca['pje_id']} ({peca['fls']})"
+                    continue
+
+            # Caso B: Tem o ID, mas o ato está genérico ou vazio
+            if id_ref and (not ato or ato.lower() in GENERIC_NAMES):
+                peca = buscar_por_id(id_ref)
+                if peca:
+                    dec["ato_processual"] = peca["titulo"]
+                    dec["id_referencia"] = f"ID {peca['pje_id']} ({peca['fls']})"
+
+            # Caso C: Tem o ato, mas faltou o ID
+            elif ato and (not id_ref or id_ref.lower() in ("n/a", "")):
+                peca = buscar_por_titulo(ato)
+                if peca:
+                    dec["id_referencia"] = f"ID {peca['pje_id']} ({peca['fls']})"
+
+        # 2. Reconciliação em 'documentos_utilizados' (Seção 6)
         docs_utilizados = data.get("documentos_utilizados", [])
         
-        # Se a LLM deixou a lista de documentos vazia, o Python popula com as peças fundamentais
+        # Se a lista veio vazia, popula diretamente com as peças essenciais
         if not docs_utilizados:
             for p in catalogo_pecas:
                 tit = p["titulo"].lower()
-                # Prioriza peças vitais de liquidação
                 if any(k in tit for k in ["senten", "acord", "embargos", "cartao", "ponto", "registro", "ctps", "inicial", "contestacao"]):
                     docs_utilizados.append({
                         "documento": p["titulo"],
@@ -278,15 +307,30 @@ class AnalystAgent:
                     })
             data["documentos_utilizados"] = docs_utilizados
         else:
-            # Se a LLM gerou a lista, apenas corrige os IDs/Fls faltantes
-            for d in docs_utilizados:
-                nome_doc = d.get("documento", "")
-                id_fls_atual = d.get("id_fls", "")
+            for doc in docs_utilizados:
+                nome = doc.get("documento", "").strip()
+                id_fls = doc.get("id_fls", "").strip()
 
-                if id_fls_atual in ("N/A", "", None) or len(id_fls_atual.strip()) < 6:
-                    peca_encontrada = encontrar_peca(nome_doc)
-                    if peca_encontrada:
-                        d["id_fls"] = f"ID {peca_encontrada['pje_id']} | {peca_encontrada['fls']}"
+                # Caso A: Inversão (o modelo colocou a hash do ID dentro de 'documento')
+                if re.search(r'\b[0-9a-f]{7}\b', nome.lower()):
+                    peca = buscar_por_id(nome)
+                    if peca:
+                        doc["documento"] = peca["titulo"]
+                        doc["id_fls"] = f"ID {peca['pje_id']} | {peca['fls']}"
+                        continue
+
+                # Caso B: Tem o ID preenchido, mas o nome do documento ficou genérico ou vazio
+                if id_fls and (not nome or nome.lower() in GENERIC_NAMES):
+                    peca = buscar_por_id(id_fls)
+                    if peca:
+                        doc["documento"] = peca["titulo"]
+                        doc["id_fls"] = f"ID {peca['pje_id']} | {peca['fls']}"
+
+                # Caso C: Tem o nome do documento, mas faltou o ID
+                elif nome and (not id_fls or id_fls.lower() in ("n/a", "")):
+                    peca = buscar_por_titulo(nome)
+                    if peca:
+                        doc["id_fls"] = f"ID {peca['pje_id']} | {peca['fls']}"
 
         return data
 
