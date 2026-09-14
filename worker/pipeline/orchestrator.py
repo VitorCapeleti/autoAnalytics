@@ -84,6 +84,16 @@ class PipelineOrchestrator:
                 s for s in segments 
                 if s.get("category") == DocumentCategory.DECISORIO.value
             ]
+            catalogo_pecas = []
+            for s in segments:
+                cat = s.get("category", "")
+                if cat in (DocumentCategory.DECISORIO.value, DocumentCategory.CONTRATUAL.value, "tabular_ponto"):
+                    catalogo_pecas.append({
+                        "titulo": s.get("title", ""),
+                        "pje_id": s.get("pje_id", "N/A"),
+                        "fls": f"Fls. {s.get('fls_inicio', 1)} a {s.get('fls_fim', 1)}",
+                        "tipo": cat
+                    })
 
             # Identifica a Sentença principal para extração de preâmbulo e relatório contratual
             sentenca_principal_path: Optional[str] = None
@@ -158,7 +168,8 @@ class PipelineOrchestrator:
                 context=context_final, 
                 process_num=process_num, 
                 mode=self.execution_mode,
-                pre_meta=pre_metadata
+                pre_meta=pre_metadata,
+                catalogo_pecas=catalogo_pecas
             )
 
             report_path = self.analyst.generate_report(analysis_data, process_num, process_work_dir)

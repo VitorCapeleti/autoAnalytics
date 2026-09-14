@@ -3,7 +3,7 @@ import re
 import json
 import logging
 import requests
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, List, Tuple
 from pathlib import Path
 import ollama
 from groq import Groq
@@ -175,20 +175,40 @@ class AnalystAgent:
         parsed = self._clean_and_parse_json(fixed_text)
         return self._unwrap_root_dict(parsed)
 
-    def _build_context_with_preamble(self, context: str, process_num: str, pre_meta: Optional[Dict[str, str]]) -> str:
+    def _build_context_with_preamble(
+        self, 
+        context: str, 
+        process_num: str, 
+        pre_meta: Optional[Dict[str, str]],
+        catalogo_pecas: Optional[List[Dict[str, Any]]] = None
+    ) -> str:
         meta = pre_meta or {}
+        
+        linhas_catalogo = []
+        if catalogo_pecas:
+            for p in catalogo_pecas:
+                linhas_catalogo.append(f"- {p['titulo']}: ID '{p['pje_id']}' | {p['fls']}")
+        bloco_catalogo = "\n".join(linhas_catalogo) if linhas_catalogo else "Não disponível."
+
         return (
             f"=== DADOS CADASTRAIS DO PROCESSO ===\n"
-            f"Número dos Autos: {meta.get('numero_processo', process_num)}\n"
+            f"Processo CNJ: {meta.get('numero_processo', process_num)}\n"
             f"Autor / Reclamante: {meta.get('reclamante', 'N/A')}\n"
             f"Réu / Reclamada: {meta.get('reclamada', 'N/A')}\n"
             f"Órgão Julgador: {meta.get('vara_trt', 'N/A')}\n"
             f"Data de Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n\n"
-            f"=== CORPO DA DECISÃO JUDICIAL ===\n"
+            f"=== TABELA OFICIAL DE PEÇAS E IDS (USE ESTES DADOS EM 'id_referencia' e 'id_fls') ===\n"
+            f"{bloco_catalogo}\n\n"
+            f"=== CORPO DAS DECISÕES JUDICIAIS ===\n"
             f"{context}\n\n"
-            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado."
+            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado, utilizando rigorosamente os IDs e Fls da tabela acima."
         )
-    def _apply_post_processing(self, data: Dict[str, Any], pre_meta: Optional[Dict[str, str]]) -> Dict[str, Any]:
+    def _apply_post_processing(
+        self, 
+        data: Dict[str, Any], 
+        pre_meta: Optional[Dict[str, str]],
+        catalogo_pecas: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
         meta = pre_meta or {}
         id_data = data.setdefault("identificacao", {})
 
@@ -205,7 +225,70 @@ class AnalystAgent:
         
         id_data["fase_processual"] = meta.get("fase_processual", "Fase de Conhecimento")
 
+        data = self._reconcile_ids_and_fls(data, catalogo_pecas)
         return self._enforce_business_rules(data)
+
+    @staticmethod
+    def _reconcile_ids_and_fls(
+        data: Dict[str, Any], 
+        catalogo_pecas: Optional[List[Dict[str, Any]]]
+    ) -> Dict[str, Any]:
+        """
+        Garante precisão cirúrgica de IDs e Fls:
+        Se a LLM omitir, errar ou colocar 'N/A', o Python cruza o título da peça
+        com a tabela de segmentação e injeta os identificadores reais do PJe.
+        """
+        if not catalogo_pecas:
+            return data
+
+        # Helper para buscar melhor correspondência no catálogo
+        def encontrar_peca(termo_busca: str) -> Optional[Dict[str, Any]]:
+            termo = termo_busca.lower().strip()
+            for p in catalogo_pecas:
+                tit = p["titulo"].lower()
+                if termo in tit or tit in termo:
+                    return p
+            return None
+
+        # 1. Reconciliação das Decisões Fundamentadoras (Seção 3)
+        decisoes = data.get("decisoes_fundamentadoras", [])
+        for dec in decisoes:
+            ato = dec.get("ato_processual", "")
+            id_atual = dec.get("id_referencia", "")
+
+            # Se o ID está vazio, N/A ou não tem 7 caracteres alfanuméricos
+            if id_atual in ("N/A", "", None) or len(id_atual.strip()) < 6:
+                peca_encontrada = encontrar_peca(ato)
+                if peca_encontrada:
+                    dec["id_referencia"] = f"ID {peca_encontrada['pje_id']} ({peca_encontrada['fls']})"
+
+        # 2. Reconciliação dos Documentos Utilizados (Seção 6)
+        docs_utilizados = data.get("documentos_utilizados", [])
+        
+        # Se a LLM deixou a lista de documentos vazia, o Python popula com as peças fundamentais
+        if not docs_utilizados:
+            for p in catalogo_pecas:
+                tit = p["titulo"].lower()
+                # Prioriza peças vitais de liquidação
+                if any(k in tit for k in ["senten", "acord", "embargos", "cartao", "ponto", "registro", "ctps", "inicial", "contestacao"]):
+                    docs_utilizados.append({
+                        "documento": p["titulo"],
+                        "id_fls": f"ID {p['pje_id']} | {p['fls']}",
+                        "informacao_extraida": "Base documental da parametrização"
+                    })
+            data["documentos_utilizados"] = docs_utilizados
+        else:
+            # Se a LLM gerou a lista, apenas corrige os IDs/Fls faltantes
+            for d in docs_utilizados:
+                nome_doc = d.get("documento", "")
+                id_fls_atual = d.get("id_fls", "")
+
+                if id_fls_atual in ("N/A", "", None) or len(id_fls_atual.strip()) < 6:
+                    peca_encontrada = encontrar_peca(nome_doc)
+                    if peca_encontrada:
+                        d["id_fls"] = f"ID {peca_encontrada['pje_id']} | {peca_encontrada['fls']}"
+
+        return data
 
     # =========================================================================
     # INFERÊNCIA REMOTA (OPENROUTER COM TOOL CALLING + FALLBACK)
@@ -406,7 +489,14 @@ class AnalystAgent:
             logger.error(f"Erro na inferência local Ollama: {e}", exc_info=True)
             return self._fallback_data(process_num, str(e))
 
-    def analyze(self, context: str, process_num: str, mode: Optional[str] = None, pre_meta: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    def analyze(
+        self, 
+        context: str, 
+        process_num: str, 
+        mode: Optional[str] = None,
+        pre_meta: Optional[Dict[str, str]] = None,
+        catalogo_pecas: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
         """Entrypoint unificado com suporte obrigatório a pre_meta em ambos os modos."""
         exec_mode = mode or os.getenv("EXECUTION_MODE", "production").lower()
         if exec_mode in ("test", "openrouter"):
