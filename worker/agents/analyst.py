@@ -202,7 +202,7 @@ class AnalystAgent:
             f"{bloco_catalogo}\n\n"
             f"=== CORPO DAS DECISÕES JUDICIAIS ===\n"
             f"{context}\n\n"
-            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado, utilizando rigorosamente os IDs e Fls da tabela acima."
+            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado, utilizando rigorosamente o nome da Peça e os IDs e Fls da tabela acima."
         )
     def _apply_post_processing(
         self, 
