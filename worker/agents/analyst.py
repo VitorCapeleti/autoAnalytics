@@ -187,7 +187,7 @@ class AnalystAgent:
         linhas_catalogo = []
         if catalogo_pecas:
             for p in catalogo_pecas:
-                linhas_catalogo.append(f"- {p['titulo']}: ID '{p['pje_id']}' | {p['fls']}")
+                linhas_catalogo.append(f"- Peça: '{p['titulo']}' <---> ID_FLS: 'ID {p['pje_id']} | {p['fls']}'")
         bloco_catalogo = "\n".join(linhas_catalogo) if linhas_catalogo else "Não disponível."
 
         return (
