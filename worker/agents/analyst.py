@@ -187,7 +187,7 @@ class AnalystAgent:
         linhas_catalogo = []
         if catalogo_pecas:
             for p in catalogo_pecas:
-                linhas_catalogo.append(f"- Peça: '{p['titulo']}' <---> ID_FLS: 'ID {p['pje_id']} | {p['fls']}'")
+                linhas_catalogo.append(f"- Documento: '{p['titulo']}' - ID_FLS: 'ID {p['pje_id']} | {p['fls']}'")
         bloco_catalogo = "\n".join(linhas_catalogo) if linhas_catalogo else "Não disponível."
 
         return (
@@ -197,12 +197,11 @@ class AnalystAgent:
             f"Réu / Reclamada: {meta.get('reclamada', 'N/A')}\n"
             f"Órgão Julgador: {meta.get('vara_trt', 'N/A')}\n"
             f"Data de Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n\n"
-            f"=== TABELA OFICIAL DE PEÇAS E IDS ===\n"
-            f"Preencha 'documento' com o nome da Peça e use estes dados também em 'id_referencia' e 'id_fls:\n"
+            f"=== TABELA OFICIAL DE DOCUMENTOS E IDS (USE ESTES DADOS 'documento' EM 'id_referencia' e 'id_fls') ===\n"
             f"{bloco_catalogo}\n\n"
             f"=== CORPO DAS DECISÕES JUDICIAIS ===\n"
             f"{context}\n\n"
-            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado, utilizando rigorosamente o nome da Peça e os IDs e Fls da tabela acima."
+            f"Com base na decisão acima, preencha os parâmetros de liquidação no schema solicitado, utilizando rigorosamente o Documento e os IDs e Fls da tabela acima."
         )
     def _apply_post_processing(
         self, 
