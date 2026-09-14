@@ -6,6 +6,7 @@ import requests
 from typing import Dict, Any, Optional, Tuple
 from pathlib import Path
 import ollama
+from groq import Groq
 from pydantic import ValidationError
 from docx import Document
 from docx.shared import Pt, Inches, RGBColor
@@ -29,6 +30,11 @@ class AnalystAgent:
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", os.getenv("AI_API_KEY", ""))
         self.openrouter_model = os.getenv("OPENROUTER_MODEL", os.getenv("AI_MODEL_NAME", "meta-llama/llama-3.3-70b-instruct:free"))
         self.openrouter_url = "https://openrouter.ai/api/v1/chat/completions"
+
+        # Configurações do Groq
+        self.groq_api_key = os.getenv("GROQ_API_KEY", "")
+        self.groq_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+        self.groq_client = Groq(api_key=self.groq_api_key) if (Groq and self.groq_api_key) else None
 
     @property
     def _system_prompt(self) -> str:
@@ -266,6 +272,81 @@ class AnalystAgent:
             logger.error(f"Falha de conexão com OpenRouter: {e}", exc_info=True)
             return self._fallback_data(process_num, str(e))
 
+    def analyze_groq(
+        self, 
+        context: str, 
+        process_num: str, 
+        pre_meta: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
+        """
+        Executa inferência no Groq (via SDK oficial ou fallback HTTP requests).
+        Suporta modelos da família Qwen com baixíssima latência.
+        """
+        if not self.groq_api_key:
+            raise ValueError("GROQ_API_KEY não foi configurada nas variáveis de ambiente.")
+
+        logger.info(f"Analyst: Inferência remota Groq ({self.groq_model})...")
+
+        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta)
+        schema_json = json.dumps(FichaParametrizacaoSchema.model_json_schema(), ensure_ascii=False)
+
+        system_instructions = (
+            f"{self._system_prompt}\n\n"
+            f"SCHEMA JSON OBRIGATÓRIO:\n{schema_json}"
+        )
+
+        raw_output = ""
+
+        if self.groq_client:
+            try:
+                completion = self.groq_client.chat.completions.create(
+                    model=self.groq_model,
+                    messages=[
+                        {"role": "system", "content": system_instructions},
+                        {"role": "user", "content": user_prompt}
+                    ],
+                    temperature=0.0,
+                    max_completion_tokens=4096,
+                    response_format={"type": "json_object"}
+                )
+                message = completion.choices[0].message
+                raw_output = getattr(message, "content", "") or ""
+            except Exception as sdk_err:
+                logger.warning(f"SDK Groq falhou ou indisponível ({sdk_err}). Tentando via endpoint REST...")
+                raw_output = ""
+
+        if not raw_output:
+            headers = {
+                "Authorization": f"Bearer {self.groq_api_key}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "model": self.groq_model,
+                "messages": [
+                    {"role": "system", "content": system_instructions},
+                    {"role": "user", "content": user_prompt}
+                ],
+                "temperature": 0.0,
+                "max_tokens": 4096,
+                "response_format": {"type": "json_object"}
+            }
+            try:
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=120
+                )
+                if resp.status_code != 200:
+                    logger.error(f"Groq API HTTP {resp.status_code}: {resp.text}")
+                    resp.raise_for_status()
+
+                choice = resp.json()["choices"][0]["message"]
+                raw_output = choice.get("content") or choice.get("text") or ""
+            except Exception as req_err:
+                logger.error(f"Falha na requisição REST Groq: {req_err}", exc_info=True)
+                return self._fallback_data(process_num, str(req_err))
+
     # =========================================================================
     # INFERÊNCIA LOCAL (OLLAMA NA RTX 3060)
     # =========================================================================
@@ -330,6 +411,7 @@ class AnalystAgent:
         exec_mode = mode or os.getenv("EXECUTION_MODE", "production").lower()
         if exec_mode in ("test", "openrouter"):
             return self.analyze_openrouter(context, process_num, pre_meta=pre_meta)
+            #return self.analyze_groq(context, process_num, pre_meta=pre_meta)
         return self.analyze_local(context, process_num, pre_meta=pre_meta)
 
     def _fallback_data(self, process_num: str, error_msg: str) -> Dict[str, Any]:

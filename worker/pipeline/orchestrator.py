@@ -129,7 +129,7 @@ class PipelineOrchestrator:
                     # Mantém até 12.000 caracteres por decisão para não estourar a janela do Qwen
                     bloco = (
                         f"<ato_decisorio titulo='{titulo}' id='{pje_id}' data='{data_doc}'>\n"
-                        f"{texto_peca.strip()[:16000]}\n"
+                        f"{texto_peca.strip()[:14000]}\n"
                         f"</ato_decisorio>"
                     )
                     blocos_decisoes.append(bloco)
