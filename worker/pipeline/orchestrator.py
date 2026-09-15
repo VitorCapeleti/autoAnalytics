@@ -31,7 +31,7 @@ class PipelineOrchestrator:
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
         self.execution_mode = os.getenv("EXECUTION_MODE", "production").lower()
-        self.max_tabular_pages = int(os.getenv("MAX_TABULAR_PAGES", "15"))
+        self.max_tabular_pages = int(os.getenv("MAX_TABULAR_PAGES", "250"))
 
         logger.info(
             f"PipelineOrchestrator pronto | Modo: {self.execution_mode.upper()} | "
@@ -204,12 +204,11 @@ class PipelineOrchestrator:
         s3_prefix: str
     ) -> None:
         """
-        Executa a extração contábil com Bypass de BERT:
-        Lê texto puro de espelhos/cartões de ponto via fitz e submete ao TypistAgent.
+        Executa a extração contábil com Bypass de BERT cobrindo todo o histórico do cartão,
+        sem truncamento de anos/períodos.
         """
         logger.info(f"Bypass de BERT: Mapeando anexos de frequência para {process_num}...")
 
-        # Filtra exclusivamente arquivos tabulares de frequência mapeados pelo TOC
         tabular_pieces = [
             s for s in segments 
             if s.get("category") in (DocumentCategory.TABULAR.value, "tabular_ponto")
@@ -224,9 +223,13 @@ class PipelineOrchestrator:
 
         for piece in tabular_pieces:
             if pages_read >= self.max_tabular_pages:
+                logger.warning(f"Teto de páginas tabulares atingido ({self.max_tabular_pages} páginas lidas).")
                 break
 
             doc = fitz.open(piece["path"])
+            total_doc_pages = len(doc)
+            logger.info(f"Lendo peça '{piece['title']}' ({total_doc_pages} páginas)...")
+
             for page in doc:
                 if pages_read >= self.max_tabular_pages:
                     break
@@ -241,12 +244,12 @@ class PipelineOrchestrator:
             doc.close()
 
         if not tabular_texts:
-            logger.warning(f"Peças tabulares sem texto digital legível (possível imagem escaneada) em {process_num}.")
+            logger.warning(f"Peças tabulares sem texto digital legível em {process_num}.")
             return
 
+        logger.info(f"Typist: Total de {pages_read} página(s) tabulares carregadas para processamento.")
         raw_context = "\n\n".join(tabular_texts)
         
-        # O TypistAgent processa via Fast-Path Determinístico ou Micro-Lotes com Schema estrito
         planilhas = self.typist.process_tabular_data(
             text_context=raw_context, 
             process_num=process_num, 

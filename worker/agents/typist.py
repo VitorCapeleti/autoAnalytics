@@ -32,18 +32,38 @@ class TypistAgent:
         self.openrouter_url = "https://openrouter.ai/api/v1/chat/completions"
 
     # =========================================================================
-    # FAST-PATH DETERMINÍSTICO (ZERO GPU)
+    # 1. FAST-PATH DETERMINÍSTICO PARA GRANDES VOLUMES (50+ PÁGINAS EM < 0.5s)
     # =========================================================================
     @staticmethod
-    def _try_deterministic_parse(text: str) -> List[Dict[str, str]]:
+    def _mask_header_dates(text: str) -> str:
         """
-        Rastreia sequencialmente datas (DD/MM/AAAA) e aloca até 12 horários (HH:MM)
-        para cada registro nas colunas Entrada1..Saída6.
+        Substitui datas contidas em linhas de cabeçalho por 'XX/XX/XXXX'
+        para evitar que 'Data de Emissão' ou 'Período' criem linhas falsas sem batidas.
         """
+        lines = text.split("\n")
+        cleaned = []
+        header_kw = re.compile(
+            r'(?i)(?:emiss[aã]o|admiss[aã]o|demiss[aã]o|nascimento|impresso\s+em|'
+            r'per[ií]odo\s+de|vig[eê]ncia|folha\s*:\s*\d+|relat[oó]rio|espelho\s+de\s+ponto)'
+        )
+        for line in lines:
+            if header_kw.search(line):
+                line = re.sub(r'\b\d{2}/\d{2}/\d{4}\b', 'XX/XX/XXXX', line)
+            cleaned.append(line)
+        return "\n".join(cleaned)
+
+    @classmethod
+    def _try_deterministic_parse(cls, text: str) -> List[Dict[str, str]]:
+        """
+        Varredura sequencial em streaming: localiza datas reais de calendário e
+        captura até 12 horários (HH:MM) para Entrada1..Saída6.
+        """
+        safe_text = cls._mask_header_dates(text)
+
         date_pattern = re.compile(r'\b(\d{2}/\d{2}/\d{4})\b')
         time_pattern = re.compile(r'\b([012]?\d:[0-5]\d)\b')
 
-        date_matches = list(date_pattern.finditer(text))
+        date_matches = list(date_pattern.finditer(safe_text))
         if not date_matches:
             return []
 
@@ -53,19 +73,22 @@ class TypistAgent:
         for i in range(total_dates):
             current_date = date_matches[i].group(1)
             start_pos = date_matches[i].end()
-            # Delimita a janela até a próxima data ou 400 caracteres à frente
-            end_pos = date_matches[i + 1].start() if i + 1 < total_dates else min(start_pos + 400, len(text))
+            
+            if i + 1 < total_dates:
+                end_pos = min(date_matches[i + 1].start(), start_pos + 450)
+            else:
+                end_pos = min(start_pos + 450, len(safe_text))
 
-            window_text = text[start_pos:end_pos]
+            window_text = safe_text[start_pos:end_pos]
             times = time_pattern.findall(window_text)
 
-            # Normaliza horários para o formato HH:MM com 2 dígitos na hora
+            # Normaliza horários para formato HH:MM
             formatted_times = []
             for t in times:
                 parts = t.split(":")
                 formatted_times.append(f"{int(parts[0]):02d}:{parts[1]}")
 
-            # Inicializa a linha com a data e as 12 colunas vazias
+            # Inicializa a linha com 13 colunas
             row_dict: Dict[str, str] = {"Data": current_date}
             for idx, col in enumerate(COLUNAS_HORARIOS):
                 row_dict[col] = formatted_times[idx] if idx < len(formatted_times) else ""
@@ -75,7 +98,7 @@ class TypistAgent:
         return registros
 
     # =========================================================================
-    # MOTOR PRINCIPAL
+    # 2. MOTOR PRINCIPAL
     # =========================================================================
     def process_tabular_data(
         self, 
@@ -94,25 +117,24 @@ class TypistAgent:
             self._save_empty_sheets(csv_path, xlsx_path)
             return [csv_path, xlsx_path]
 
-        # 1. Tentativa via Fast-Path Determinístico (<10ms)
         fast_records = self._try_deterministic_parse(text_context)
         
-        # Valida se há horários preenchidos no fast-path
         valid_punches = sum(1 for r in fast_records if r["Entrada1"] != "")
         density = (valid_punches / len(fast_records)) if fast_records else 0.0
 
-        if len(fast_records) >= 15 and density >= 0.30:
+        if len(fast_records) >= 15 and density >= 0.25:
             logger.info(
                 f"Typist Fast-Path VÁLIDO: {len(fast_records)} dias mapeados "
-                f"({valid_punches} com batidas detectadas). Processamento instantâneo."
+                f"({valid_punches} com batidas de ponto identificadas). "
+                f"Processamento completo de todo o histórico sem uso de tokens."
             )
             df = pd.DataFrame(fast_records)[COLUNAS_CARTAO]
             return self._export_dataframes(df, csv_path, xlsx_path, output_dir)
 
-        # 2. Fallback para LLM (Micro-Lotes CSV) se o layout do PDF for irregular
+        # 2. Fallback para LLM (Micro-Lotes CSV) caso o texto venha com layout não-padrão
         logger.warning(
-            f"Typist Fast-Path insuficiente (Densidade de batidas: {density:.1%}). "
-            "Acionando inferência em micro-lotes estruturados..."
+            f"Typist Fast-Path insuficiente (Densidade: {density:.1%}). "
+            f"Acionando inferência em micro-lotes estruturados..."
         )
 
         header_str = ";".join(COLUNAS_CARTAO)
@@ -121,7 +143,7 @@ class TypistAgent:
             "Gere estritamente linhas no formato CSV com delimitador ponto-e-vírgula (;).\n\n"
             f"CABEÇALHO OBRIGATÓRIO (primeira linha):\n{header_str}\n\n"
             "DIRETRIZES DE FORMATAÇÃO:\n"
-            "1. NÃO adicione blocos de markdown (sem ```csv ou ```).\n"
+            "1. NÃO adicione blocos de markdown (sem ```csv).\n"
             "2. NÃO escreva texto antes ou depois da tabela.\n"
             "3. Cada linha DEVE conter exatamente 13 campos (1 data + 12 batidas de ponto).\n"
             "4. Se o empregado teve menos de 6 turnos, preencha os horários restantes com vazios (;;).\n"
@@ -150,13 +172,10 @@ class TypistAgent:
 
         if all_dfs:
             final_df = pd.concat(all_dfs, ignore_index=True)
-            # Remove eventuais cabeçalhos repetidos pela LLM entre lotes
             final_df = final_df[final_df["Data"].str.strip().str.lower() != "data"]
-            final_df.drop_duplicates(subset=["Data", "Entrada1", "Saída1"], inplace=True)
         else:
             final_df = pd.DataFrame(columns=COLUNAS_CARTAO)
 
-        # Garante a ordem e completude das 13 colunas
         for col in COLUNAS_CARTAO:
             if col not in final_df.columns:
                 final_df[col] = ""
@@ -164,11 +183,17 @@ class TypistAgent:
 
         return self._export_dataframes(final_df, csv_path, xlsx_path, output_dir)
 
+    # =========================================================================
+    # 3. MÉTODOS AUXILIARES E EXPORTAÇÃO CHRONOLÓGICA INTELIGENTE
+    # =========================================================================
     def _infer_local(self, system: str, user: str) -> str:
         try:
             resp = self.ollama_client.chat(
                 model=self.ollama_model,
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user}
+                ],
                 options={
                     "temperature": 0.0,
                     "num_ctx": 4096,
@@ -185,10 +210,16 @@ class TypistAgent:
             logger.error("Typist: OPENROUTER_API_KEY ausente.")
             return ""
 
-        headers = {"Authorization": f"Bearer {self.openrouter_api_key}", "Content-Type": "application/json"}
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_api_key}",
+            "Content-Type": "application/json"
+        }
         payload = {
             "model": self.openrouter_model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ],
             "temperature": 0.0,
             "max_tokens": 1500
         }
@@ -202,11 +233,11 @@ class TypistAgent:
 
     @staticmethod
     def _parse_csv_output(raw_csv: str) -> pd.DataFrame:
-        """Parseia o texto CSV e padroniza rigorosamente as 13 colunas."""
         if not raw_csv:
             return pd.DataFrame(columns=COLUNAS_CARTAO)
 
         clean = re.sub(r'```(?:csv)?', '', raw_csv).strip()
+
         try:
             df = pd.read_csv(io.StringIO(clean), sep=';', on_bad_lines='skip', dtype=str)
             if len(df.columns) >= 13:
@@ -215,6 +246,7 @@ class TypistAgent:
                 return df
         except Exception:
             pass
+
         rows = []
         for line in clean.split("\n"):
             line_str = line.strip()
@@ -230,17 +262,39 @@ class TypistAgent:
         return pd.DataFrame(rows, columns=COLUNAS_CARTAO) if rows else pd.DataFrame(columns=COLUNAS_CARTAO)
 
     def _export_dataframes(self, df: pd.DataFrame, csv_path: Path, xlsx_path: Path, out_dir: Path) -> List[Path]:
-        """Ordena cronologicamente e exporta o CSV com ponto-e-vírgula e o arquivo Excel."""
+        """
+        Deduplicação de alta precisão e ordenação temporal:
+        - Se uma mesma data aparecer na transição de duas páginas, prioriza a linha com mais batidas.
+        - Ordena rigorosamente de forma cronológica (ex: 2018 até 2025).
+        """
         df = df.fillna("")
-        try:
-            df["_dt"] = pd.to_datetime(df["Data"], format="%d/%m/%Y", errors="coerce")
-            df.sort_values(by="_dt", inplace=True)
-            df.drop(columns=["_dt"], inplace=True)
-        except Exception:
-            pass
+
+        # 1. Converte data temporária para ordenação
+        df["_dt"] = pd.to_datetime(df["Data"], format="%d/%m/%Y", errors="coerce")
+        # Descarta linhas onde a data é inválida
+        df = df[df["_dt"].notnull()].copy()
+
+        # 2. Pontuação de preenchimento: dá prioridade para linhas que têm horários preenchidos
+        df["_score_batidas"] = 0
+        for col in COLUNAS_HORARIOS:
+            df["_score_batidas"] += (df[col].str.strip() != "").astype(int)
+
+        # 3. Ordena por Data (crescente) e por score de batidas (decrescente)
+        df.sort_values(by=["_dt", "_score_batidas"], ascending=[True, False], inplace=True)
+
+        # 4. Remove duplicatas da mesma data mantendo a que tem mais batidas
+        df.drop_duplicates(subset=["Data"], keep="first", inplace=True)
+
+        # 5. Remove colunas auxiliares
+        df.drop(columns=["_dt", "_score_batidas"], inplace=True)
+
+        # 6. Exportação final em CSV com ; e Excel
         df.to_csv(csv_path, index=False, sep=';', encoding='utf-8-sig')
         df.to_excel(xlsx_path, index=False, engine='openpyxl')
-        logger.info(f"Typist: Planilhas geradas com {len(df)} linhas padronizadas em {out_dir}")
+        logger.info(
+            f"Typist: Planilhas consolidadas com SUCESSO! Total de {len(df)} registros diários "
+            f"(de {df['Data'].iloc[0] if not df.empty else 'N/A'} até {df['Data'].iloc[-1] if not df.empty else 'N/A'}) em {out_dir}"
+        )
         return [csv_path, xlsx_path]
 
     @staticmethod
