@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import io
@@ -205,7 +206,7 @@ class TypistAgent:
             logger.error(f"Typist local falhou: {e}")
             return ""
 
-    def _infer_openrouter(self, system: str, user: str) -> str:
+    def _infer_openrouter(self, system: str, user: str, max_tokens: int = 1500) -> str:
         if not self.openrouter_api_key:
             logger.error("Typist: OPENROUTER_API_KEY ausente.")
             return ""
@@ -221,15 +222,139 @@ class TypistAgent:
                 {"role": "user", "content": user}
             ],
             "temperature": 0.0,
-            "max_tokens": 1500
+            "max_tokens": max_tokens,
+            # Modelos de raciocínio queimariam o budget de tokens "pensando"
+            "reasoning": {"effort": "none", "exclude": True}
         }
         try:
             r = requests.post(self.openrouter_url, headers=headers, json=payload, timeout=90)
+            if r.status_code == 400:
+                # Modelo não suporta campos estendidos: retry com payload mínimo
+                payload.pop("reasoning", None)
+                r = requests.post(self.openrouter_url, headers=headers, json=payload, timeout=90)
             r.raise_for_status()
-            return r.json()["choices"][0]["message"]["content"].strip()
+            msg = r.json()["choices"][0]["message"]
+            return (msg.get("content") or "").strip()
         except Exception as e:
             logger.error(f"Typist remoto falhou: {e}")
             return ""
+
+    # =========================================================================
+    # DIGITAÇÃO DE FICHA FINANCEIRA (ABA C DO EXCEL)
+    # =========================================================================
+    def process_ficha_financeira(
+        self, 
+        text_context: str, 
+        process_num: str,
+        mode: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Extrai rubricas salariais e competências (MMM-YY) a partir das Fichas Financeiras/Holerites.
+        Retorna estrutura para montagem da matriz horizontal no Excel.
+        """
+        exec_mode = mode or os.getenv("EXECUTION_MODE", "production").lower()
+        if not text_context.strip():
+            logger.warning(f"Typist: Texto de ficha financeira vazio para {process_num}.")
+            return {"colunas_verbas": [], "linhas": []}
+
+        system_prompt = (
+            "Você é um Perito Contábil especializado em Fichas Financeiras e Folhas de Pagamento.\n"
+            "Analise os extratos e extraia os valores mensais de cada rubrica salarial.\n\n"
+            "SAÍDA OBRIGATÓRIA EM JSON ESTREITO:\n"
+            "{\n"
+            '  "colunas_verbas": ["SALARIO BASE", "COMPL. SALARIO", "PREMIO"],\n'
+            '  "linhas": [\n'
+            '    {"competencia": "May-21", "valores": {"SALARIO BASE": 1500.00, "COMPL. SALARIO": 1185.26, "PREMIO": 57.50}},\n'
+            '    {"competencia": "Jun-21", "valores": {"SALARIO BASE": 1500.00, "COMPL. SALARIO": 1345.00, "PREMIO": null}}\n'
+            "  ]\n"
+            "}\n"
+            "REGRAS:\n"
+            "- Competência estritamente no padrão MMM-YY (ex: Jan-21, Feb-21, Mar-21, etc).\n"
+            "- Apenas números decimais com ponto (sem 'R$'). Use null para rubricas ausentes no mês."
+        )
+
+        user_prompt = f"EXTRATOS DA FICHA FINANCEIRA:\n{text_context[:10000]}\n\nJSON:"
+
+        try:
+            if exec_mode in ("test", "openrouter"):
+                raw = self._infer_openrouter(system_prompt, user_prompt, max_tokens=4096)
+            else:
+                resp = self.ollama_client.chat(
+                    model=self.ollama_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt}
+                    ],
+                    format="json",
+                    options={"temperature": 0.0, "num_ctx": 8192, "num_predict": 4096}
+                )
+                raw = resp['message']['content'].strip()
+
+            data = self._parse_json_resiliente(raw)
+            if not isinstance(data, dict):
+                return {"colunas_verbas": [], "linhas": []}
+            return data
+
+        except Exception as e:
+            logger.error(f"Typist: Falha na extração da ficha financeira: {e}")
+            return {"colunas_verbas": [], "linhas": []}
+
+    @staticmethod
+    def _parse_json_resiliente(raw: str) -> Dict[str, Any]:
+        """Extrai JSON da resposta removendo markdown/think tags e reparando truncamento."""
+        if not raw:
+            return {}
+        clean = re.sub(r'(?i)<think>[\s\S]*?</think>', '', raw)
+        clean = re.sub(r'```(?:json)?', '', clean).strip()
+
+        start = clean.find('{')
+        end = clean.rfind('}')
+        if start == -1:
+            return {}
+
+        if end == -1 or end < start:
+            # JSON truncado: descarta chave pendurada e retrocede até estrutura válida
+            frag = re.sub(r'[,\{]\s*"[^"\\]*"?\s*:?\s*$', '', clean[start:])
+            text = frag.rstrip().rstrip(',')
+            for _ in range(100):
+                candidate = text
+                if len(re.findall(r'(?<!\\)"', candidate)) % 2 != 0:
+                    candidate += '"'
+                stack, in_str = [], False
+                for ch in candidate:
+                    if ch == '"':
+                        in_str = not in_str
+                    elif not in_str:
+                        if ch in ('{', '['):
+                            stack.append(ch)
+                        elif ch == '}' and stack and stack[-1] == '{':
+                            stack.pop()
+                        elif ch == ']' and stack and stack[-1] == '[':
+                            stack.pop()
+                for opener in reversed(stack):
+                    candidate += '}' if opener == '{' else ']'
+                candidate = re.sub(r',\s*([\]}])', r'\1', candidate)
+                try:
+                    return json.loads(candidate)
+                except json.JSONDecodeError:
+                    cut = text.rfind(',')
+                    if cut != -1:
+                        text = text[:cut]
+                        continue
+                    cut = max(text.rfind('}'), text.rfind(']'))
+                    if cut != -1:
+                        text = text[:cut + 1]
+                        continue
+                    return {}
+            return {}
+        else:
+            clean = clean[start:end + 1]
+
+        clean = re.sub(r',\s*([\]}])', r'\1', clean)
+        try:
+            return json.loads(clean)
+        except json.JSONDecodeError:
+            return {}
 
     @staticmethod
     def _parse_csv_output(raw_csv: str) -> pd.DataFrame:

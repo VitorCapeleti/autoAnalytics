@@ -1,42 +1,33 @@
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
 
 
 class IdentificacaoProcesso(BaseModel):
-    numero_processo: str = Field(default="N/A", description="Número CNJ unificado")
-    reclamante: str = Field(default="N/A", description="Nome completo do autor")
-    reclamada: str = Field(default="N/A", description="Razão social das rés/devedoras")
-    vara_trt: str = Field(default="N/A", description="Vara do Trabalho e Região do TRT")
-    data_ajuizamento: str = Field(default="N/A", description="DD/MM/AAAA")
-    fase_processual: str = Field(default="Liquidação de Sentença", description="Fase atual")
-
+    numero_processo: str = Field(default="", description="Número do processo no padrão CNJ")
+    reclamante: str = Field(default="", description="Nome do Autor / Reclamante")
+    reclamada: str = Field(default="", description="Nome da Ré / Reclamada")
+    vara_trt: str = Field(default="", description="Vara do Trabalho e Tribunal de Origem")
+    data_ajuizamento: str = Field(default="", description="Data de distribuição/ajuizamento")
+    fase_processual: str = Field(default="Fase de Conhecimento", description="Fase processual atual")
+    data_transito_julgado: str = Field(default="Pendente / Fase Recursal", description="Trânsito em julgado ou fase recursal")
 
 class DadosContratuais(BaseModel):
-    admissao: str = Field(default="N/A", description="Data de admissão DD/MM/AAAA")
-    demissao: str = Field(default="N/A", description="Data de desligamento DD/MM/AAAA")
-    modalidade_rescisao: str = Field(default="N/A", description="Ex: Dispensa sem justa causa, Pedido, Rescisão indireta")
-    ultimo_salario: str = Field(default="N/A", description="Última remuneração demonstrada nos autos")
-    outros_dados_relevantes: Optional[str] = Field(default="", description="Evolução, função, jornada contratual")
-
-
-class DecisaoFundamentadora(BaseModel):
-    ato_processual: str = Field(description="Sentença, Acórdão TRT, Decisão de Embargos")
-    id_referencia: str = Field(default="N/A", description="ID da peça no PJe ou Fls.")
-    data: str = Field(default="N/A", description="Data do ato processual DD/MM/AAAA")
-    efeito_relevante: str = Field(description="Comando com reflexo patrimonial")
-
+    data_admissao: str = Field(default="Não informada", description="Data de admissão do trabalhador")
+    data_demissao: str = Field(default="Não informada", description="Data de demissão/rescisão")
+    funcao: str = Field(default="Não informada", description="Cargo ou função exercida")
+    remuneracao_base: str = Field(default="Não informada", description="Último salário ou evolução salarial reconhecida")
+    periodo_contratual: str = Field(default="Todo o pacto", description="Período do vínculo de emprego")
 
 class VerbaParametrizada(BaseModel):
-    nome_verba: str = Field(description="Nome canônico da verba procedente")
-    comando_decisao: str = Field(description="Critério objetivo fixado no comando judicial")
-    periodo_apuracao: str = Field(description="Marco prescricional ou período de vigência")
-    base_calculo: str = Field(description="Rubricas que compõem a base")
-    percentual_quantidade_valor: str = Field(description="Percentual, divisor, adicional ou valor fixo")
-    reflexos_deferidos: str = Field(description="Rol taxativo de verbas reflexas deferidas")
-    incidencias_particularidades: str = Field(default="N/A", description="Súmulas aplicáveis, OJ 394, etc.")
-    deducoes_compensacoes: str = Field(default="N/A", description="Compensação global ou dedução mês a mês autorizada")
-    observacoes_calculo: str = Field(default="", description="Determinações ao calculista")
-
+    nome_verba: str = Field(description="Nome da verba (ex: Horas Extras, Intervalo Intrajornada, Diferenças Salariais, Adicional Noturno)")
+    tipo_procedencia: str = Field(default="Procedente em Parte", description="'Procedente' ou 'Procedente em Parte'")
+    comando_decisao: str = Field(default="", description="Comando condenatório do juiz: o que exatamente foi deferido na fundamentação/dispositivo")
+    base_calculo: str = Field(default="Remuneração global (Súmula 264 TST)", description="Base salarial expressa na decisão")
+    periodo_apuracao: str = Field(default="Todo o pacto", description="Marco temporal de apuração da verba")
+    divisor: str = Field(default="220", description="Divisor fixado (ex: 220, 200, 180)")
+    percentual_quantidade_valor: str = Field(default="50%", description="Percentual do adicional, quantidade de horas ou valor deferido")
+    reflexos_deferidos: List[str] = Field(default_factory=list, description="Lista de reflexos expressamente autorizados (ex: DSR, 13º, férias + 1/3, FGTS + 40%, aviso prévio)")
+    criterios_apuracao: str = Field(default="Dedução global (OJ 415), dias trabalhados", description="Critérios de dedução, cartões válidos, evolução, etc.")
 
 class CriteriosAtualizacaoEncargos(BaseModel):
     juros_correcao_monetaria: str = Field(default="ADC 58 STF (IPCA-E fase pré-judicial e SELIC a partir do ajuizamento)")
@@ -47,30 +38,45 @@ class CriteriosAtualizacaoEncargos(BaseModel):
     irrf: str = Field(default="Rendimento Recebido Acumuladamente (RRA - art. 12-A Lei 7.713/88)")
     honorarios_sucumbenciais: str = Field(default="N/A", description="Percentual e base dos honorários")
     honorarios_periciais: str = Field(default="N/A", description="Valor e sucumbente na pretensão pericial")
+    custas_processuais: str = Field(default="A cargo da reclamada", description="Valor e responsabilidade das custas")
     custas_outras: str = Field(default="N/A", description="Valor das custas processuais fixadas")
-
-
-class PontoAtencao(BaseModel):
-    divergencias_inconsistencias: str = Field(default="Nenhuma inconsistência material detectada.")
-    limitacoes_particularidades: str = Field(default="Observar prescrição quinquenal e limites da inicial (art. 492 CPC).")
-    orientacao_especifica_calculista: str = Field(default="")
-
 
 class DocumentoUtilizado(BaseModel):
     documento: str = Field(default="Documento não identificado", description="Identificação da peça")
     id_fls: str = Field(default="N/A", description="ID do PJe e/ou intervalo de páginas")
     informacao_extraida: str = Field(default="Conteúdo utilizado na fundamentação", description="Dado utilizado na parametrização")
 
+class VerbaNaoIntegrante(BaseModel):
+    verba: str = Field(description="Título do pedido indeferido/extinto")
+    motivo: str = Field(default="", description="Razão sucinta do indeferimento na sentença/acórdão")
 
 class FichaParametrizacaoSchema(BaseModel):
-    requer_digitacao: bool = Field(
-        default=False, 
-        description="True se houver condenação em horas extras, adicional noturno ou necessidade de apurar cartões/holerites"
+    identificacao: IdentificacaoProcesso = Field(default_factory=IdentificacaoProcesso)
+    contrato: DadosContratuais = Field(default_factory=DadosContratuais)
+    
+    # Verbas com condenação (Procedentes integrais OU em parte)
+    verbas_deferidas: List[VerbaParametrizada] = Field(
+        default_factory=list,
+        description="Lista de TODAS as verbas deferidas ou PARCIALMENTE DEFERIDAS (com qualquer condenação pecuniária)"
     )
-    identificacao: IdentificacaoProcesso
-    contrato: DadosContratuais
-    decisoes_fundamentadoras: List[DecisaoFundamentadora]
-    verbas_deferidas: List[VerbaParametrizada]
-    atualizacao_encargos: CriteriosAtualizacaoEncargos
-    pontos_atencao: PontoAtencao
-    documentos_utilizados: List[DocumentoUtilizado]
+    
+    # Verbas sem condenação (Pedidos totalmente rejeitados)
+    verbas_nao_integrantes: List[VerbaNaoIntegrante] = Field(
+        default_factory=list,
+        description="Lista de pedidos que foram TOTALMENTE REJEITADOS / INDEFERIDOS na sentença/acórdão"
+    )
+    
+    atualizacao_encargos: CriteriosAtualizacaoEncargos = Field(default_factory=CriteriosAtualizacaoEncargos)
+    documentos_utilizados: List[DocumentoUtilizado] = Field(default_factory=list)
+    
+    resultado_acao: str = Field(
+        default="Procedente em Parte",
+        description="'Procedente em Parte', 'Procedente' ou 'Totalmente Improcedente'"
+    )
+    motivo_improcedencia_total: str = Field(
+        default="", 
+        description="Preencher SOMENTE se 100% dos pedidos tiverem sido julgados improcedentes"
+    )
+    
+    requer_cartao_ponto: bool = Field(default=False)
+    requer_ficha_financeira: bool = Field(default=False)

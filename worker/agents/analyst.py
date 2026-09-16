@@ -8,11 +8,7 @@ from pathlib import Path
 import ollama
 from groq import Groq
 from pydantic import ValidationError
-from docx import Document
-from docx.shared import Pt, Inches, RGBColor
-from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.oxml import parse_xml
-from docx.oxml.ns import nsdecls
+from pipeline.excel_builder import ExcelReportBuilder
 
 from schema.schema_params import FichaParametrizacaoSchema
 
@@ -39,36 +35,141 @@ class AnalystAgent:
     @property
     def _system_prompt(self) -> str:
         return (
-            "Você é um Perito Calculista da Justiça do Trabalho encarregado de preencher a Ficha de Parametrização.\n"
-            "Sua análise deve se basear ESTRITAMENTE nos documentos contidos nas tags <sentenca_integral> e <acordaos_e_reformas_recursais>.\n\n"
-            "DIRETRIZES CONTRA ALUCINAÇÃO:\n"
-            "1. REGRA DE PROCEDÊNCIA: Preencha a lista 'verbas_deferidas' SOMENTE com verbas expressamente CONDENADAS ou JULGADAS PROCEDENTES. Se um pedido foi julgado IMPROCEDENTE ou INDEFERIDO na fundamentação, NÃO o inclua na lista.\n"
-            "2. PARÂMETROS REAIS: Extraia a 'base_calculo', 'percentual_quantidade_valor' e 'reflexos_deferidos' diretamente dos capítulos de fundamentação da sentença. Se a decisão não fixar um parâmetro, preencha com 'Critério legal / não especificado'. NUNCA invente reflexos ou percentuais.\n"
-            "3. FIDELIDADE CONTRATUAL: Extraia admissão, demissão e último salário do relatório dos fatos da sentença. Se ausente, preencha 'Não informado nos autos decisórios'.\n"
-            "4. OBJETIVIDADE: Seja telegráfico e direto. Responda apenas com o JSON Schema solicitado."
+            "Você é um Perito Calculista Trabalhista de alta precisão técnica.\n"
+            "Sua missão é extrair integralmente os parâmetros de liquidação das decisões judiciais.\n\n"
+            "DIRETRIZES DE PROCEDÊNCIA E PARCIALIDADE:\n"
+            "1. REGRA DO ACOLHIMENTO PARCIAL ('ACOLHO EM PARTE' / 'PROCEDENTE EM PARTE'):\n"
+            "   - Na Justiça do Trabalho, quase todas as condenações são parciais (ex: autor pediu 3 horas extras, o juiz deferiu 1 hora).\n"
+            "   - TODA VERBA COM CONDENAÇÃO, MESMO QUE PARCIAL, DEVE ESTAR EM 'verbas_deferidas'.\n"
+            "   - Extraia a base de cálculo, divisor, adicional e reflexos decididos pelo magistrado.\n"
+            "   - NUNCA descarte uma verba porque ela foi deferida 'apenas em parte'.\n"
+            "2. DESTINO DOS PEDIDOS REJEITADOS:\n"
+            "   - Pedidos totalmente indeferidos (ex: dano moral rejeitado, insalubridade indeferida) DEVEM ir para 'verbas_nao_integrantes'.\n"
+            "3. IMPROCEDÊNCIA TOTAL:\n"
+            "   - O campo 'resultado_acao' só deve ser 'Totalmente Improcedente' se a ré foi absolvida de 100% dos pedidos.\n"
+            "   - Havendo condenação em QUALQUER verba ou reflexo, a ação é 'Procedente em Parte'.\n"
+            "4. RASTREABILIDADE:\n"
+            "   - Associe os documentos utilizados aos seus respectivos IDs/Fls listados na tabela oficial de peças.\n"
+            "5. FIDELIDADE CONTRATUAL (OBRIGATÓRIO):\n"
+            "   - Admissão, demissão, função e remuneração constam no 'RELATÓRIO DOS FATOS' (início da sentença) "
+            "ou no bloco === RELATÓRIO DA SENTENÇA === fornecido no prompt.\n"
+            "   - NUNCA deixe esses campos com o valor padrão se a informação existir no texto.\n"
+            "   - Se realmente ausente dos autos, preencha com 'Não informado nos autos decisórios'.\n"
+            "6. DISPOSITIVO É A FONTE DA CONDENAÇÃO:\n"
+            "   - A condenação do juiz está no FINAL da sentença, no dispositivo (após 'ANTE O EXPOSTO' / 'JULGO').\n"
+            "   - Baseie 'verbas_deferidas' e 'resultado_acao' EXCLUSIVAMENTE no dispositivo e na fundamentação das decisões, "
+            "NUNCA nos pedidos da petição inicial.\n"
+            "   - Se o dispositivo contém QUALQUER comando condenatório, é OBRIGATÓRIO listar a verba correspondente.\n"
+            "7. OBJETIVIDADE: Seja telegráfico e direto. Responda apenas com o JSON Schema solicitado."
         )
 
     # =========================================================================
     # PARSERS, DESEMBRULHO E CORREÇÃO DE JSON
     # =========================================================================
     @staticmethod
-    def _clean_and_parse_json(text: str) -> Dict[str, Any]:
-        """Extrai blocos JSON, remove markdown e trata vírgulas órfãs."""
+    def _clean_and_parse_json(text: Any) -> Dict[str, Any]:
+        """
+        Extrai e repara blocos JSON de forma resiliente contra Markdown,
+        tags de pensamento (<think>...</think>), ausência de chaves e JSONs
+        truncados no meio da geração.
+        """
+        if text is None:
+            raise ValueError("Payload recebido da LLM é nulo (NoneType).")
+
+        if not isinstance(text, str):
+            text = str(text)
+
         text = text.strip()
+        if not text:
+            raise ValueError("Payload recebido da LLM é uma string vazia.")
+
+        # Remove blocos de raciocínio de modelos "thinking" (<think>...</think>)
+        text = re.sub(r'(?i)<think>[\s\S]*?</think>', '', text).strip()
+        # Remove tag de abertura órfã (modelo cortado antes de fechar o think)
+        text = re.sub(r'(?i)^<think>[\s\S]*$', '', text).strip()
+
         if "```" in text:
             match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', text)
             if match:
                 text = match.group(1).strip()
+            else:
+                text = re.sub(r'^```(?:json)?\s*', '', text).strip()
 
+        # 3. Localização dos delimitadores
         start = text.find('{')
-        end = text.rfind('}')
-        if start != -1 and end != -1:
-            text = text[start:end + 1]
+        if start == -1:
+            raise ValueError(f"Caractere inicial '{{' não localizado na resposta: {text[:250]}")
 
-        # Tratamento de vírgulas trailing antes de fechar chaves/colchetes
-        text = re.sub(r',\s*([\]}])', r'\1', text)
+        fragment = text[start:]
 
-        return json.loads(text)
+        # 4. Tentativa direta no maior bloco aparentemente completo
+        end = fragment.rfind('}')
+        if end != -1:
+            direto = re.sub(r',\s*([\]}])', r'\1', fragment[:end + 1])
+            try:
+                return json.loads(direto)
+            except json.JSONDecodeError:
+                pass
+
+        # 5. JSON truncado/irregular: salvamento iterativo preservando objetos completos
+        logger.warning("JSON truncado ou irregular na resposta da LLM. Acionando salvamento sintático...")
+        salvaged = AnalystAgent._salvage_truncated_json(fragment)
+        try:
+            return json.loads(salvaged)
+        except json.JSONDecodeError as jde:
+            raise ValueError(f"JSON malformado ou truncado pela LLM ({jde}): {salvaged[:350]}")
+
+    @staticmethod
+    def _close_open_structures(fragment: str) -> str:
+        """Fecha aspas abertas e empilha/fecha chaves e colchetes pendentes."""
+        if len(re.findall(r'(?<!\\)"', fragment)) % 2 != 0:
+            fragment += '"'
+        stack = []
+        in_str = False
+        for char in fragment:
+            if char == '"':
+                in_str = not in_str
+            elif not in_str:
+                if char in ('{', '['):
+                    stack.append(char)
+                elif char == '}' and stack and stack[-1] == '{':
+                    stack.pop()
+                elif char == ']' and stack and stack[-1] == '[':
+                    stack.pop()
+        for opener in reversed(stack):
+            fragment += '}' if opener == '{' else ']'
+        return fragment
+
+    @staticmethod
+    def _salvage_truncated_json(fragment: str) -> str:
+        """
+        Recupera o máximo possível de um JSON truncado no meio da geração.
+        Se o corte caiu no meio de uma chave sem valor (ex: {"periodo_apa),
+        retrocede iterativamente até o último par chave-valor completo,
+        preservando todas as verbas/objetos já emitidos por inteiro.
+        """
+        # 1. Descarta chave pendurada sem valor no final (ex: , "periodo_apa)
+        fragment = re.sub(r'[,\{]\s*"[^"\\]*"?\s*:?\s*$', '', fragment)
+
+        text = fragment.rstrip().rstrip(',')
+        for _ in range(100):
+            candidate = AnalystAgent._close_open_structures(text)
+            candidate = re.sub(r',\s*([\]}])', r'\1', candidate)
+            try:
+                json.loads(candidate)
+                return candidate
+            except json.JSONDecodeError:
+                # Retrocede para o último separador estrutural completo
+                cut = text.rfind(',')
+                if cut != -1:
+                    text = text[:cut]
+                    continue
+                cut = max(text.rfind('}'), text.rfind(']'))
+                if cut != -1:
+                    text = text[:cut + 1]
+                    continue
+                raise ValueError("Não foi possível salvar nenhum objeto válido do JSON truncado.")
+        raise ValueError("Limite de iterações de salvamento de JSON excedido.")
 
     @staticmethod
     def _unwrap_root_dict(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -110,6 +211,17 @@ class AnalystAgent:
             "documentosutilizados": "documentos_utilizados",
             "documentos_utilizados": "documentos_utilizados",
             
+            "verbanaointegrante": "verbas_nao_integrantes",
+            "verbasnaointegrantes": "verbas_nao_integrantes",
+            "verbas_nao_integrantes": "verbas_nao_integrantes",
+
+            "resultadoacao": "resultado_acao",
+            "resultado_da_acao": "resultado_acao",
+            "motivoimprocedenciatotal": "motivo_improcedencia_total",
+
+            "requercartaoponto": "requer_cartao_ponto",
+            "requerfichafinanceira": "requer_ficha_financeira",
+
             "requer_digitacao": "requer_digitacao",
             "requerdigitacao": "requer_digitacao"
         }
@@ -127,7 +239,7 @@ class AnalystAgent:
             target_key = KEY_ALIASES.get(clean_k, k)
             
             # Se for uma única verba/decisão que deveria ser lista, converte em lista
-            if target_key in ("verbas_deferidas", "decisoes_fundamentadoras", "documentos_utilizados"):
+            if target_key in ("verbas_deferidas", "verbas_nao_integrantes", "decisoes_fundamentadoras", "documentos_utilizados"):
                 if isinstance(v, dict):
                     v = [v]
                 elif not isinstance(v, list):
@@ -136,7 +248,7 @@ class AnalystAgent:
 
         return normalized
 
-    def _self_heal_json(self, raw_bad_output: str, error_details: str) -> Dict[str, Any]:
+    def _self_heal_json(self, raw_bad_output: str, error_details: str, exec_mode: str = "openrouter") -> Dict[str, Any]:
         """Loop de correção rápida: reenvia apenas o JSON quebrado e o erro sem o contexto do PDF."""
         logger.warning("Acionando loop de auto-correção sintática de JSON...")
 
@@ -153,25 +265,41 @@ class AnalystAgent:
             f"Corrija os campos e a sintaxe para satisfazer o schema. Retorne apenas o JSON corrigido:"
         )
 
-        headers = {
-            "Authorization": f"Bearer {self.openrouter_api_key}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": self.openrouter_model,
-            "messages": [
-                {"role": "system", "content": heal_system},
-                {"role": "user", "content": heal_prompt}
-            ],
-            "temperature": 0.1,
-            "max_tokens": 4096,
-            "response_format": {"type": "json_object"}
-        }
+        if exec_mode in ("test", "openrouter") and self.openrouter_api_key:
+            headers = {
+                "Authorization": f"Bearer {self.openrouter_api_key}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "model": self.openrouter_model,
+                "messages": [
+                    {"role": "system", "content": heal_system},
+                    {"role": "user", "content": heal_prompt}
+                ],
+                "temperature": 0.1,
+                "max_tokens": 8192,
+                "response_format": {"type": "json_object"}
+            }
+            resp = requests.post(self.openrouter_url, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            fixed_text = resp.json()["choices"][0]["message"]["content"]
+        else:
+            # Auto-correção na GPU local (Ollama)
+            resp = self.ollama_client.chat(
+                model=self.ollama_model,
+                messages=[
+                    {"role": "system", "content": heal_system},
+                    {"role": "user", "content": heal_prompt}
+                ],
+                format="json",
+                options={
+                    "temperature": 0.0,
+                    "num_ctx": 8192,
+                    "num_predict": 4096
+                }
+            )
+            fixed_text = resp["message"]["content"]
 
-        resp = requests.post(self.openrouter_url, headers=headers, json=payload, timeout=60)
-        resp.raise_for_status()
-        fixed_text = resp.json()["choices"][0]["message"]["content"]
-        
         parsed = self._clean_and_parse_json(fixed_text)
         return self._unwrap_root_dict(parsed)
 
@@ -190,6 +318,14 @@ class AnalystAgent:
                 linhas_catalogo.append(f"- Peça: '{p['titulo']}' - ID_FLS: 'ID {p['pje_id']} | {p['fls']}'")
         bloco_catalogo = "\n".join(linhas_catalogo) if linhas_catalogo else "Não disponível."
 
+        # Relatório dos fatos extraído deterministicamente da sentença:
+        # fonte primária de admissão, demissão, função e remuneração.
+        relatorio = (meta.get("relatorio_fatos") or "").strip()
+        bloco_relatorio = (
+            f"=== RELATÓRIO DA SENTENÇA (DADOS CONTRATUAIS OFICIAIS) ===\n"
+            f"{relatorio[:2500]}\n\n"
+        ) if relatorio else ""
+
         return (
             f"=== DADOS CADASTRAIS DO PROCESSO ===\n"
             f"Processo CNJ: {meta.get('numero_processo', process_num)}\n"
@@ -197,6 +333,7 @@ class AnalystAgent:
             f"Réu / Reclamada: {meta.get('reclamada', 'N/A')}\n"
             f"Órgão Julgador: {meta.get('vara_trt', 'N/A')}\n"
             f"Data de Ajuizamento: {meta.get('data_ajuizamento', 'N/A')}\n\n"
+            f"{bloco_relatorio}"
             f"=== TABELA OFICIAL DE PEÇAS E IDENTIFICADORES ===\n"
             f"Preencha 'documento' com o nome da Peça e 'id_fls' com o ID_FLS correspondente:\n"
             f"{bloco_catalogo}\n\n"
@@ -205,10 +342,11 @@ class AnalystAgent:
             f"Preencha a Ficha de Parametrização no schema solicitado utilizando rigorosamente os pares de Peça e ID_FLS acima."
         )
     def _apply_post_processing(
-        self, 
-        data: Dict[str, Any], 
+        self,
+        data: Dict[str, Any],
         pre_meta: Optional[Dict[str, str]],
-        catalogo_pecas: Optional[List[Dict[str, Any]]] = None
+        catalogo_pecas: Optional[List[Dict[str, Any]]] = None,
+        context_texto: str = ""
     ) -> Dict[str, Any]:
         meta = pre_meta or {}
         id_data = data.setdefault("identificacao", {})
@@ -227,7 +365,7 @@ class AnalystAgent:
         id_data["fase_processual"] = meta.get("fase_processual", "Fase de Conhecimento")
 
         data = self._reconcile_ids_and_fls(data, catalogo_pecas)
-        return self._enforce_business_rules(data)
+        return self._enforce_business_rules(data, context_texto=context_texto)
 
     @staticmethod
     def _reconcile_ids_and_fls(
@@ -341,19 +479,22 @@ class AnalystAgent:
         self, 
         context: str, 
         process_num: str, 
-        pre_meta: Optional[Dict[str, str]] = None
+        pre_meta: Optional[Dict[str, str]] = None,
+        catalogo_pecas: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
         logger.info(f"Analyst: Inferência remota OpenRouter ({self.openrouter_model})...")
         if not self.openrouter_api_key:
-            raise ValueError("OPENROUTER_API_KEY ausente.")
+            logger.error("OPENROUTER_API_KEY ausente.")
+            return self._fallback_data(process_num, "OPENROUTER_API_KEY não configurada")
 
-        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta)
+        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta, catalogo_pecas)
         headers = {
             "Authorization": f"Bearer {self.openrouter_api_key}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://lexcalc.local",
+            "X-Title": "LexCalc"
         }
 
-        # Reforça schema no prompt para modelos que não suportam grammar sampling nativo
         schema_json = json.dumps(FichaParametrizacaoSchema.model_json_schema(), ensure_ascii=False)
         system_instructions = (
             f"{self._system_prompt}\n\n"
@@ -366,44 +507,90 @@ class AnalystAgent:
                 {"role": "system", "content": system_instructions},
                 {"role": "user", "content": user_prompt}
             ],
-            "temperature": 0.1,
-            "max_tokens": 4096,
-            "response_format": {"type": "json_object"}
+            "temperature": 0.0,
+            "max_tokens": 8192,
+            "response_format": {"type": "json_object"},
+            # Modelos de raciocínio (ex: dots-note, deepseek-r1) queimam o budget
+            # de tokens "pensando" e devolvem o content vazio: desativa o thinking.
+            "reasoning": {"effort": "none", "exclude": True}
         }
 
-        raw_output = ""
         try:
-            resp = requests.post(self.openrouter_url, headers=headers, json=payload, timeout=120)
-            resp.raise_for_status()
-            choice = resp.json()["choices"][0]["message"]
-            raw_output = choice.get("content", "")
+            resp = requests.post(self.openrouter_url, headers=headers, json=payload, timeout=180)
 
-            dict_data = self._clean_and_parse_json(raw_output)
-            dict_data = self._unwrap_root_dict(dict_data)
-            validated = FichaParametrizacaoSchema.model_validate(dict_data)
-            data = validated.model_dump()
-            return self._apply_post_processing(data, pre_meta)
+            # Modelos free podem rejeitar 'response_format' ou 'reasoning' (HTTP 400):
+            # repete a chamada uma única vez com o payload mínimo compatível.
+            if resp.status_code == 400:
+                logger.warning("OpenRouter rejeitou payload estendido (HTTP 400). Retentando em modo compatibilidade...")
+                payload_min = {
+                    "model": payload["model"],
+                    "messages": payload["messages"],
+                    "temperature": 0.0,
+                    "max_tokens": 8192
+                }
+                resp = requests.post(self.openrouter_url, headers=headers, json=payload_min, timeout=180)
 
-        except (json.JSONDecodeError, ValidationError) as err:
-            logger.warning(f"Falha de validação remota: {err}. Acionando auto-correção...")
+            if resp.status_code != 200:
+                logger.error(f"OpenRouter retornou HTTP {resp.status_code}: {resp.text}")
+                return self._fallback_data(process_num, f"OpenRouter HTTP {resp.status_code}: {resp.text[:250]}")
+
+            res_json = resp.json()
+            if "error" in res_json:
+                err_msg = res_json["error"].get("message") if isinstance(res_json["error"], dict) else str(res_json["error"])
+                logger.error(f"OpenRouter reportou erro interno: {err_msg}")
+                return self._fallback_data(process_num, f"OpenRouter API Error: {err_msg}")
+
+            choices = res_json.get("choices", [])
+            if not choices:
+                logger.error(f"OpenRouter retornou choices vazias: {res_json}")
+                return self._fallback_data(process_num, "OpenRouter retornou choices vazias")
+
+            msg = choices[0].get("message", {})
+            finish_reason = choices[0].get("finish_reason")
+
+            # Captura do conteúdo final. NUNCA usar msg['reasoning'] como fonte:
+            # é prosa de raciocínio, não JSON do schema.
+            raw_output = msg.get("content") or msg.get("text") or ""
+
+            # Fallback se respondeu via tool_calls
+            if not raw_output and msg.get("tool_calls"):
+                raw_output = msg["tool_calls"][0]["function"].get("arguments") or ""
+
+            if not raw_output or not str(raw_output).strip():
+                logger.error(
+                    f"OpenRouter devolveu content nulo/vazio. "
+                    f"finish_reason: '{finish_reason}', refusal: '{msg.get('refusal')}', "
+                    f"reasoning_present: {bool(msg.get('reasoning'))}. Resposta: {msg}"
+                )
+                return self._fallback_data(process_num, f"OpenRouter content vazio (finish_reason: {finish_reason})")
+
             try:
-                fixed_dict = self._self_heal_json(raw_output, str(err))
-                validated = FichaParametrizacaoSchema.model_validate(fixed_dict)
-                data = validated.model_dump()
-                return self._apply_post_processing(data, pre_meta)
-            except Exception as heal_err:
-                logger.error(f"Auto-correção remota falhou: {heal_err}", exc_info=True)
-                return self._fallback_data(process_num, f"Erro remoto: {str(heal_err)}")
+                dict_data = self._clean_and_parse_json(raw_output)
+                dict_data = self._unwrap_root_dict(dict_data)
+                validated = FichaParametrizacaoSchema.model_validate(dict_data)
+            except (ValueError, ValidationError) as val_err:
+                # Recupera o self-heal de produção: tenta corrigir o JSON antes de desistir
+                logger.warning(f"Falha de parse/validação remota: {val_err}. Acionando auto-correção...")
+                try:
+                    fixed_dict = self._self_heal_json(raw_output, str(val_err), exec_mode="openrouter")
+                    validated = FichaParametrizacaoSchema.model_validate(fixed_dict)
+                except Exception as heal_err:
+                    logger.error(f"Auto-correção remota falhou: {heal_err}", exc_info=True)
+                    return self._fallback_data(process_num, f"Erro remoto: {heal_err}")
+
+            data = validated.model_dump()
+            return self._apply_post_processing(data, pre_meta, catalogo_pecas, context_texto=context)
 
         except Exception as e:
-            logger.error(f"Falha de conexão com OpenRouter: {e}", exc_info=True)
+            logger.error(f"Falha no processamento OpenRouter: {e}", exc_info=True)
             return self._fallback_data(process_num, str(e))
 
     def analyze_groq(
-        self, 
-        context: str, 
-        process_num: str, 
-        pre_meta: Optional[Dict[str, str]] = None
+        self,
+        context: str,
+        process_num: str,
+        pre_meta: Optional[Dict[str, str]] = None,
+        catalogo_pecas: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
         """
         Executa inferência no Groq (via SDK oficial ou fallback HTTP requests).
@@ -414,7 +601,7 @@ class AnalystAgent:
 
         logger.info(f"Analyst: Inferência remota Groq ({self.groq_model})...")
 
-        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta)
+        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta, catalogo_pecas)
         schema_json = json.dumps(FichaParametrizacaoSchema.model_json_schema(), ensure_ascii=False)
 
         system_instructions = (
@@ -433,7 +620,7 @@ class AnalystAgent:
                         {"role": "user", "content": user_prompt}
                     ],
                     temperature=0.0,
-                    max_completion_tokens=4096,
+                    max_completion_tokens=8192,
                     response_format={"type": "json_object"}
                 )
                 message = completion.choices[0].message
@@ -454,7 +641,7 @@ class AnalystAgent:
                     {"role": "user", "content": user_prompt}
                 ],
                 "temperature": 0.0,
-                "max_tokens": 4096,
+                "max_tokens": 8192,
                 "response_format": {"type": "json_object"}
             }
             try:
@@ -474,41 +661,93 @@ class AnalystAgent:
                 logger.error(f"Falha na requisição REST Groq: {req_err}", exc_info=True)
                 return self._fallback_data(process_num, str(req_err))
 
+        # Parse, validação e pós-processamento (o método anteriormente não retornava nada)
+        try:
+            dict_data = self._clean_and_parse_json(raw_output)
+            dict_data = self._unwrap_root_dict(dict_data)
+            validated = FichaParametrizacaoSchema.model_validate(dict_data)
+            data = validated.model_dump()
+            return self._apply_post_processing(data, pre_meta, catalogo_pecas, context_texto=context)
+        except Exception as parse_err:
+            logger.error(f"Falha ao interpretar saída do Groq: {parse_err}", exc_info=True)
+            return self._fallback_data(process_num, str(parse_err))
+
     # =========================================================================
     # INFERÊNCIA LOCAL (OLLAMA NA RTX 3060)
     # =========================================================================
-    def _enforce_business_rules(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        """Ativação determinística da digitação baseada nas verbas procedentes consolidadas."""
+    def _enforce_business_rules(self, data: Dict[str, Any], context_texto: str = "") -> Dict[str, Any]:
+        """
+        Regras de negócio e blindagem contra falsos negativos de procedência parcial.
+        """
+        verbas = data.get("verbas_deferidas", [])
+        upper_context = context_texto.upper()
+
+        marcadores_condenacao = [
+            "PROCEDENTE EM PARTE", "PROCEDENTES EM PARTE", "ACOLHO EM PARTE",
+            "JULGO PARCIALMENTE PROCEDENTE", "CONDENO A RECLAMADA", "CONDENO O RECLAMADO",
+            "DEFIRO O PAGAMENTO", "CONDENAR A RECLAMADA"
+        ]
+        houve_condenacao = any(m in upper_context for m in marcadores_condenacao)
+
+        # Se existem verbas deferidas ou se o juiz condenou expressamente no texto:
+        if len(verbas) > 0 or houve_condenacao:
+            if houve_condenacao and len(verbas) == 0:
+                logger.error(
+                    "BLINDAGEM ACIONADA: o texto decisório contém condenação expressa, "
+                    "mas a LLM retornou 'verbas_deferidas' vazia. O resultado foi corrigido "
+                    "para 'Procedente em Parte', porém as verbas precisam de revisão manual."
+                )
+            data["resultado_acao"] = "Procedente em Parte"
+            data["motivo_improcedencia_total"] = ""
+        elif data.get("resultado_acao", "").strip().lower() != "totalmente improcedente" and len(verbas) == 0:
+            # Sem verbas e sem marcador de condenação: se a LLM não marcou improcedência
+            # mas também não extraiu nada, mantemos o resultado declarado pelo modelo.
+            logger.warning(
+                f"LLM retornou resultado_acao='{data.get('resultado_acao')}' sem verbas deferidas "
+                "e sem marcadores de condenação no texto."
+            )
+
+        # Flags para o Digitador (Typist)
         ponto_keywords = {
             "hora extra", "horas extras", "sobrejornada", "suplementar", "extraordinaria",
             "adicional noturno", "intervalo intrajornada", "intervalo interjornada",
-            "art. 71", "art. 66", "art. 384", "banco de horas", "cartao de ponto",
-            "espelho de ponto", "jornada", "dsr", "repouso semanal"
+            "banco de horas", "jornada", "dsr", "repouso semanal"
         }
 
-        verbas = data.get("verbas_deferidas", [])
         necessita_ponto = False
-
         for vb in verbas:
-            texto_verba = f"{vb.get('nome_verba', '')} {vb.get('comando_decisao', '')}".lower()
-            if any(kw in texto_verba for kw in ponto_keywords):
+            txt = f"{vb.get('nome_verba', '')} {vb.get('comando_decisao', '')} {vb.get('criterios_apuracao', '')}".lower()
+            if any(kw in txt for kw in ponto_keywords):
                 necessita_ponto = True
                 break
 
-        data["requer_digitacao"] = bool(data.get("requer_digitacao") or necessita_ponto)
+        data["requer_cartao_ponto"] = bool(data.get("requer_cartao_ponto") or necessita_ponto)
+        data["requer_digitacao"] = data["requer_cartao_ponto"]
+
+        # Flag de Ficha Financeira
+        if any("diferen" in str(v.get("nome_verba", "")).lower() or "salari" in str(v.get("nome_verba", "")).lower() for v in verbas):
+            data["requer_ficha_financeira"] = True
+
         return data
+
     
     def analyze_local(
-        self, 
-        context: str, 
-        process_num: str, 
-        pre_meta: Optional[Dict[str, str]] = None
+        self,
+        context: str,
+        process_num: str,
+        pre_meta: Optional[Dict[str, str]] = None,
+        catalogo_pecas: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
         logger.info(f"Analyst: Inferência local Ollama ({self.ollama_model})...")
-        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta)
+        user_prompt = self._build_context_with_preamble(context, process_num, pre_meta, catalogo_pecas)
 
+        raw = ""
         try:
-            # Opções rigorosamente calibradas para deter alucinações no Qwen 14B
+            # O parâmetro format= já aplica a gramática do schema via GBNF.
+            # Não injetamos o schema no system prompt para economizar ~1.500 tokens
+            # do contexto de 8.192, evitando corte silencioso das decisões judiciais.
+            # num_predict elevado: o schema XLSX possui muito mais campos por verba
+            # (9 campos + listas), e 1500 tokens truncava o JSON no meio da resposta.
             response = self.ollama_client.chat(
                 model=self.ollama_model,
                 messages=[
@@ -521,13 +760,25 @@ class AnalystAgent:
                     "top_p": 0.1,
                     "repeat_penalty": 1.15,
                     "num_ctx": 8192,
-                    "num_predict": 1500
+                    "num_predict": 4096
                 }
             )
             raw = response['message']['content']
-            parsed = FichaParametrizacaoSchema.model_validate_json(raw)
+
+            try:
+                parsed = FichaParametrizacaoSchema.model_validate_json(raw)
+            except (ValueError, ValidationError) as val_err:
+                # Tenta reparo sintático local antes do fallback total
+                logger.warning(f"Validação local falhou ({val_err}). Tentando reparo/self-heal...")
+                try:
+                    repaired = self._unwrap_root_dict(self._clean_and_parse_json(raw))
+                    parsed = FichaParametrizacaoSchema.model_validate(repaired)
+                except (ValueError, ValidationError):
+                    healed = self._self_heal_json(raw, str(val_err), exec_mode="production")
+                    parsed = FichaParametrizacaoSchema.model_validate(healed)
+
             data = parsed.model_dump()
-            return self._apply_post_processing(data, pre_meta)
+            return self._apply_post_processing(data, pre_meta, catalogo_pecas, context_texto=context)
 
         except Exception as e:
             logger.error(f"Erro na inferência local Ollama: {e}", exc_info=True)
@@ -541,224 +792,55 @@ class AnalystAgent:
         pre_meta: Optional[Dict[str, str]] = None,
         catalogo_pecas: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
-        """Entrypoint unificado com suporte obrigatório a pre_meta em ambos os modos."""
+        """Entrypoint unificado com repasse obrigatório de pre_meta e catalogo_pecas em todos os modos."""
         exec_mode = mode or os.getenv("EXECUTION_MODE", "production").lower()
         if exec_mode in ("test", "openrouter"):
-            return self.analyze_openrouter(context, process_num, pre_meta=pre_meta)
-            #return self.analyze_groq(context, process_num, pre_meta=pre_meta)
-        return self.analyze_local(context, process_num, pre_meta=pre_meta)
+            return self.analyze_openrouter(context, process_num, pre_meta=pre_meta, catalogo_pecas=catalogo_pecas)
+            #return self.analyze_groq(context, process_num, pre_meta=pre_meta, catalogo_pecas=catalogo_pecas)
+        return self.analyze_local(context, process_num, pre_meta=pre_meta, catalogo_pecas=catalogo_pecas)
 
     def _fallback_data(self, process_num: str, error_msg: str) -> Dict[str, Any]:
         fallback = FichaParametrizacaoSchema(
             identificacao={"numero_processo": process_num, "fase_processual": "ERRO_ANALISE"},
-            contrato={"admissao": "N/A", "demissao": "N/A", "modalidade_rescisao": "N/A", "ultimo_salario": "N/A"},
-            decisoes_fundamentadoras=[],
+            contrato={},
             verbas_deferidas=[],
+            verbas_nao_integrantes=[],
             atualizacao_encargos={},
-            pontos_atencao={"divergencias_inconsistencias": f"Falha na análise LLM: {error_msg}"},
             documentos_utilizados=[],
-            requer_digitacao=False
+            resultado_acao="Erro na Análise Automatizada",
+            motivo_improcedencia_total=f"Falha na análise LLM: {error_msg}",
+            requer_cartao_ponto=False,
+            requer_ficha_financeira=False
         )
         return fallback.model_dump()
 
     # =========================================================================
     # GERAÇÃO DOCX
     # =========================================================================
-    def generate_report(self, analysis_data: Dict[str, Any], process_num: str, output_dir: Path) -> Path:
+    def generate_report(self, data: Dict[str, Any], process_num: str, output_dir: Path) -> Path:
         output_dir.mkdir(parents=True, exist_ok=True)
-        doc = Document()
 
-        for s in doc.sections:
-            s.top_margin = Inches(0.8)
-            s.bottom_margin = Inches(0.8)
-            s.left_margin = Inches(0.8)
-            s.right_margin = Inches(0.8)
-
-        style_normal = doc.styles['Normal']
-        style_normal.font.name = 'Calibri'
-        style_normal.font.size = Pt(10)
-        style_normal.font.color.rgb = RGBColor(0x33, 0x33, 0x33)
-
-        title_p = doc.add_paragraph()
-        r_title = title_p.add_run("FICHA DE PARAMETRIZAÇÃO DE CÁLCULO TRABALHISTA")
-        r_title.bold = True
-        r_title.font.size = Pt(14)
-        r_title.font.color.rgb = RGBColor(0, 51, 102)
-
-        sub_p = doc.add_paragraph()
-        r_sub = sub_p.add_run("MODELO-BASE • PROJETO DE AUTOMATIZAÇÃO DE CÁLCULOS")
-        r_sub.font.size = Pt(9)
-        r_sub.font.color.rgb = RGBColor(0x7F, 0x8C, 0x8D)
-
-        self._add_divider(doc)
-
-        # 1. Identificação
-        doc.add_heading("1. IDENTIFICAÇÃO DO PROCESSO", level=2)
-        id_data = analysis_data.get("identificacao", {})
-        t_id = doc.add_table(rows=6, cols=2)
-        t_id.alignment = WD_TABLE_ALIGNMENT.CENTER
-        self._populate_key_value_table(t_id, [
-            ("Número do processo:", id_data.get("numero_processo", process_num)),
-            ("Reclamante:", id_data.get("reclamante", "N/A")),
-            ("Reclamada:", id_data.get("reclamada", "N/A")),
-            ("Vara / TRT:", id_data.get("vara_trt", "N/A")),
-            ("Data de ajuizamento:", id_data.get("data_ajuizamento", "N/A")),
-            ("Fase processual:", id_data.get("fase_processual", "N/A"))
-        ])
-
-        # 2. Dados Contratuais
-        doc.add_heading("2. DADOS CONTRATUAIS", level=2)
-        ct_data = analysis_data.get("contrato", {})
-        t_ct = doc.add_table(rows=5, cols=2)
-        t_ct.alignment = WD_TABLE_ALIGNMENT.CENTER
-        self._populate_key_value_table(t_ct, [
-            ("Data de admissão:", ct_data.get("admissao", "N/A")),
-            ("Data de desligamento:", ct_data.get("demissao", "N/A")),
-            ("Modalidade da rescisão:", ct_data.get("modalidade_rescisao", "N/A")),
-            ("Último salário / remuneração:", ct_data.get("ultimo_salario", "N/A")),
-            ("Outros dados contratuais relevantes:", ct_data.get("outros_dados_relevantes", ""))
-        ])
-
-        # 3. Decisões Fundamentadoras
-        doc.add_heading("3. DECISÕES QUE FUNDAMENTAM O CÁLCULO", level=2)
-        decisoes = analysis_data.get("decisoes_fundamentadoras", [])
-        t_dec = doc.add_table(rows=1 + max(len(decisoes), 1), cols=4)
-        t_dec.alignment = WD_TABLE_ALIGNMENT.CENTER
-        for idx, h in enumerate(["Ato processual", "ID / referência", "Data", "Efeito relevante para o cálculo"]):
-            cell = t_dec.cell(0, idx)
-            cell.text = h
-            self._set_cell_header(cell)
-
-        if decisoes:
-            for r_idx, dec in enumerate(decisoes, start=1):
-                t_dec.cell(r_idx, 0).text = str(dec.get("ato_processual", ""))
-                t_dec.cell(r_idx, 1).text = str(dec.get("id_referencia", ""))
-                t_dec.cell(r_idx, 2).text = str(dec.get("data", ""))
-                t_dec.cell(r_idx, 3).text = str(dec.get("efeito_relevante", ""))
-        else:
-            t_dec.cell(1, 0).text = "Nenhuma decisão mapeada"
-        self._style_table_borders(t_dec)
-
-        # 4. Verbas Deferidas
-        doc.add_heading("4. VERBAS DEFERIDAS E PARÂMETROS DE CÁLCULO", level=2)
-        verbas = analysis_data.get("verbas_deferidas", [])
-        if not verbas:
-            doc.add_paragraph("Nenhuma verba deferida ou processo julgado improcedente.")
-        else:
-            for i, vb in enumerate(verbas, start=1):
-                p_vbt = doc.add_paragraph()
-                r_vbt = p_vbt.add_run(f"VERBA {i} — {str(vb.get('nome_verba', '')).upper()}")
-                r_vbt.bold = True
-                r_vbt.font.size = Pt(11)
-                r_vbt.font.color.rgb = RGBColor(0, 51, 102)
-
-                t_vb = doc.add_table(rows=8, cols=2)
-                t_vb.alignment = WD_TABLE_ALIGNMENT.CENTER
-                self._populate_key_value_table(t_vb, [
-                    ("Critério / comando da decisão:", vb.get("comando_decisao", "")),
-                    ("Período de apuração:", vb.get("periodo_apuracao", "")),
-                    ("Base de cálculo:", vb.get("base_calculo", "")),
-                    ("Percentual / quantidade / valor:", vb.get("percentual_quantidade_valor", "")),
-                    ("Reflexos deferidos:", vb.get("reflexos_deferidos", "")),
-                    ("Incidências / particularidades:", vb.get("incidencias_particularidades", "")),
-                    ("Deduções / compensações:", vb.get("deducoes_compensacoes", "")),
-                    ("Observações para o cálculo:", vb.get("observacoes_calculo", ""))
-                ])
-
-        # 5. Atualização e Encargos
-        doc.add_heading("5. CRITÉRIOS DE ATUALIZAÇÃO E ENCARGOS", level=2)
-        at_data = analysis_data.get("atualizacao_encargos", {})
-        t_at = doc.add_table(rows=9, cols=2)
-        t_at.alignment = WD_TABLE_ALIGNMENT.CENTER
-        self._populate_key_value_table(t_at, [
-            ("Juros e correção monetária:", at_data.get("juros_correcao_monetaria", "")),
-            ("Termo inicial / marco:", at_data.get("termo_inicial_marco", "")),
-            ("FGTS / juros do FGTS:", at_data.get("fgts_juros", "")),
-            ("INSS – cota reclamante:", at_data.get("inss_cota_reclamante", "")),
-            ("INSS – cota reclamada:", at_data.get("inss_cota_reclamada", "")),
-            ("IRRF:", at_data.get("irrf", "")),
-            ("Honorários sucumbenciais:", at_data.get("honorarios_sucumbenciais", "")),
-            ("Honorários periciais:", at_data.get("honorarios_periciais", "")),
-            ("Custas / outras parcelas:", at_data.get("custas_outras", ""))
-        ])
-
-        # 6. Pontos de Atenção
-        doc.add_heading("6. PONTOS DE ATENÇÃO", level=2)
-        pa_data = analysis_data.get("pontos_atencao", {})
-        t_pa = doc.add_table(rows=3, cols=2)
-        t_pa.alignment = WD_TABLE_ALIGNMENT.CENTER
-        self._populate_key_value_table(t_pa, [
-            ("Divergências / inconsistências:", pa_data.get("divergencias_inconsistencias", "")),
-            ("Limitações / particularidades:", pa_data.get("limitacoes_particularidades", "")),
-            ("Orientação específica ao calculista:", pa_data.get("orientacao_especifica_calculista", ""))
-        ])
-
-        # 7. Documentos Utilizados
-        doc.add_heading("7. DOCUMENTOS / ELEMENTOS UTILIZADOS NA PARAMETRIZAÇÃO", level=2)
-        docs_used = analysis_data.get("documentos_utilizados", [])
-        t_doc = doc.add_table(rows=1 + max(len(docs_used), 1), cols=3)
-        t_doc.alignment = WD_TABLE_ALIGNMENT.CENTER
-        for idx, h in enumerate(["Documento", "ID / fls.", "Informação extraída"]):
-            cell = t_doc.cell(0, idx)
-            cell.text = h
-            self._set_cell_header(cell)
-
-        if docs_used:
-            for r_idx, d in enumerate(docs_used, start=1):
-                t_doc.cell(r_idx, 0).text = str(d.get("documento", ""))
-                t_doc.cell(r_idx, 1).text = str(d.get("id_fls", ""))
-                t_doc.cell(r_idx, 2).text = str(d.get("informacao_extraida", ""))
-        else:
-            t_doc.cell(1, 0).text = "Informações extraídas do corpo principal dos autos"
-        self._style_table_borders(t_doc)
-
-        out_path = output_dir / f"Resumo_{process_num}.docx"
-        doc.save(str(out_path))
-        return out_path
-
-    # =========================================================================
-    # FORMATAÇÃO XML DAS TABELAS
-    # =========================================================================
-    def _populate_key_value_table(self, table, data_pairs):
-        self._style_table_borders(table)
-        for idx, (label, val) in enumerate(data_pairs):
-            c_label, c_val = table.cell(idx, 0), table.cell(idx, 1)
-            c_label.width = Inches(2.2)
-            c_val.width = Inches(4.6)
-            
-            p_label = c_label.paragraphs[0]
-            r_l = p_label.add_run(label)
-            r_l.bold = True
-            r_l.font.size = Pt(9.5)
-            
-            p_val = c_val.paragraphs[0]
-            r_v = p_val.add_run(str(val) if val else "")
-            r_v.font.size = Pt(9.5)
-
-    def _set_cell_header(self, cell):
-        shading = parse_xml(r'<w:shd {} w:fill="F2F4F7"/>'.format(nsdecls('w')))
-        cell._tc.get_or_add_tcPr().append(shading)
-        for p in cell.paragraphs:
-            for r in p.runs:
-                r.bold = True
-                r.font.size = Pt(9.5)
-                r.font.color.rgb = RGBColor(0, 51, 102)
-
-    def _style_table_borders(self, table):
-        tblPr = table._tbl.tblPr
-        borders = parse_xml(
-            r'<w:tblBorders {} >'
-            r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="D3D3D3"/>'
-            r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="D3D3D3"/>'
-            r'  <w:left w:val="none"/>'
-            r'  <w:right w:val="none"/>'
-            r'  <w:insideH w:val="single" w:sz="4" w:space="0" w:color="E0E0E0"/>'
-            r'  <w:insideV w:val="none"/>'
-            r'</w:tblBorders>'.format(nsdecls('w'))
+        verbas_deferidas = data.get("verbas_deferidas", [])
+        is_improcedente = (
+            data.get("resultado_acao", "").strip().lower() == "totalmente improcedente"
         )
-        tblPr.append(borders)
 
-    def _add_divider(self, doc):
-        p = doc.add_paragraph()
-        p_border = parse_xml(r'<w:pBdr {}><w:bottom w:val="single" w:sz="6" w:space="1" w:color="003366"/></w:pBdr>'.format(nsdecls('w')))
-        p._p.get_or_add_pPr().append(p_border)
+        if is_improcedente and len(verbas_deferidas) == 0:
+            parecer_path = output_dir / f"Parecer_Improcedencia_{process_num}.txt"
+            motivo = data.get("motivo_improcedencia_total") or "Ação julgada integralmente improcedente. Absolvição total da reclamada."
+            
+            parecer_texto = (
+                f"PARECER TÉCNICO DE IMPROCEDÊNCIA\n"
+                f"Processo: {process_num}\n"
+                f"Reclamante: {data.get('identificacao', {}).get('reclamante', 'N/A')}\n"
+                f"Reclamada: {data.get('identificacao', {}).get('reclamada', 'N/A')}\n\n"
+                f"CONCLUSÃO:\n{motivo}\n"
+            )
+            parecer_path.write_text(parecer_texto, encoding="utf-8")
+            logger.info(f"Analyst: Parecer de improcedência gerado em {parecer_path}")
+            return parecer_path
+
+        xlsx_path = output_dir / f"Resumo_Parametros_{process_num}.xlsx"
+        ExcelReportBuilder.build_initial_summary(data, xlsx_path)
+        logger.info(f"Analyst: Planilha de parâmetros XLSX gerada com sucesso em {xlsx_path}")
+        return xlsx_path
