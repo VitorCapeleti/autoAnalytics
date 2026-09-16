@@ -743,11 +743,6 @@ class AnalystAgent:
 
         raw = ""
         try:
-            # O parâmetro format= já aplica a gramática do schema via GBNF.
-            # Não injetamos o schema no system prompt para economizar ~1.500 tokens
-            # do contexto de 8.192, evitando corte silencioso das decisões judiciais.
-            # num_predict elevado: o schema XLSX possui muito mais campos por verba
-            # (9 campos + listas), e 1500 tokens truncava o JSON no meio da resposta.
             response = self.ollama_client.chat(
                 model=self.ollama_model,
                 messages=[
@@ -760,7 +755,7 @@ class AnalystAgent:
                     "top_p": 0.1,
                     "repeat_penalty": 1.15,
                     "num_ctx": 8192,
-                    "num_predict": 4096
+                    "num_predict": 1500
                 }
             )
             raw = response['message']['content']
