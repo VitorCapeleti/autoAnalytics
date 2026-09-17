@@ -754,6 +754,7 @@ class AnalystAgent:
                     {"role": "system", "content": self._system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
+                think=False,
                 format=FichaParametrizacaoSchema.model_json_schema(),
                 options={
                     "temperature": 0.0,
