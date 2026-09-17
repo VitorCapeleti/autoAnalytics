@@ -34,8 +34,8 @@ class PipelineOrchestrator:
         self.execution_mode = os.getenv("EXECUTION_MODE", "production").lower()
         self.max_tabular_pages = int(os.getenv("MAX_TABULAR_PAGES", "250"))
         self.is_local_mode = self.execution_mode not in ("test", "openrouter")
-        self.decisions_budget = 15_000 if self.is_local_mode else 16_000
-        self.rag_max_blocks = 5 if self.is_local_mode else 6
+        self.decisions_budget = 16_000 if self.is_local_mode else 16_000
+        self.rag_max_blocks = 6 if self.is_local_mode else 6
 
         logger.info(
             f"PipelineOrchestrator pronto | Modo: {self.execution_mode.upper()} | "
