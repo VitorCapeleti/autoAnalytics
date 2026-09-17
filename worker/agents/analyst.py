@@ -35,37 +35,18 @@ class AnalystAgent:
     @property
     def _system_prompt(self) -> str:
         return (
-            "Você é um Perito Calculista Trabalhista de alta precisão técnica.\n"
-            "Sua missão é extrair integralmente os parâmetros de liquidação das decisões judiciais.\n\n"
-            "DIRETRIZES DE PROCEDÊNCIA E PARCIALIDADE:\n"
-            "1. REGRA DO ACOLHIMENTO PARCIAL ('ACOLHO EM PARTE' / 'PROCEDENTE EM PARTE'):\n"
-            "   - Na Justiça do Trabalho, quase todas as condenações são parciais (ex: autor pediu 3 horas extras, o juiz deferiu 1 hora).\n"
-            "   - TODA VERBA COM CONDENAÇÃO, MESMO QUE PARCIAL, DEVE ESTAR EM 'verbas_deferidas'.\n"
-            "   - Extraia a base de cálculo, divisor, adicional e reflexos decididos pelo magistrado.\n"
-            "   - NUNCA descarte uma verba porque ela foi deferida 'apenas em parte'.\n"
-            "2. DESTINO DOS PEDIDOS REJEITADOS:\n"
-            "   - Pedidos totalmente indeferidos (ex: dano moral rejeitado, insalubridade indeferida) DEVEM ir para 'verbas_nao_integrantes'.\n"
-            "3. IMPROCEDÊNCIA TOTAL:\n"
-            "   - O campo 'resultado_acao' só deve ser 'Totalmente Improcedente' se a ré foi absolvida de 100% dos pedidos.\n"
-            "   - Havendo condenação em QUALQUER verba ou reflexo, a ação é 'Procedente em Parte'.\n"
-            "4. RASTREABILIDADE:\n"
-            "   - Associe os documentos utilizados aos seus respectivos IDs/Fls listados na tabela oficial de peças.\n"
-            "5. FIDELIDADE CONTRATUAL (OBRIGATÓRIO):\n"
-            "   - Admissão, demissão, função e remuneração constam no 'RELATÓRIO DOS FATOS' (início da sentença) "
-            "ou no bloco === RELATÓRIO DA SENTENÇA === fornecido no prompt.\n"
-            "   - NUNCA deixe esses campos com o valor padrão se a informação existir no texto.\n"
-            "   - Se realmente ausente dos autos, preencha com 'Não informado nos autos decisórios'.\n"
-            "6. DISPOSITIVO É A FONTE DA CONDENAÇÃO:\n"
-            "   - A condenação do juiz está no FINAL da sentença, no dispositivo (após 'ANTE O EXPOSTO' / 'JULGO').\n"
-            "   - Baseie 'verbas_deferidas' e 'resultado_acao' EXCLUSIVAMENTE no dispositivo e na fundamentação das decisões, "
-            "NUNCA nos pedidos da petição inicial.\n"
-            "   - Se o dispositivo contém QUALQUER comando condenatório, é OBRIGATÓRIO listar a verba correspondente.\n"
-            "7. PARÂMETROS REAIS (ANTI-PLACEHOLDER):\n"
-            "   - Extraia 'base_calculo', 'divisor', 'percentual_quantidade_valor' e 'reflexos' DIRETAMENTE do texto da decisão.\n"
-            "   - Se a decisão não fixou um parâmetro, escreva 'Critério legal / não especificado na decisão'.\n"
-            "   - É PROIBIDO inventar valores, placeholders (ex: 'value_from_dispositivo') ou nomes de variáveis.\n"
-            "   - Escreva sempre o CONTEÚDO FINAL (texto real), nunca descrições de onde buscar o dado.\n"
-            "8. OBJETIVIDADE: Seja telegráfico e direto. Responda apenas com o JSON Schema solicitado."
+            "Você é um Perito Calculista Trabalhista Sênior (PJe-Calc) de precisão cirúrgica.\n"
+            "Sua missão é extrair parâmetros exatos das decisões judiciais para um arquivo de liquidação JSON.\n\n"
+            
+            "REGRAS DE EXTRAÇÃO ESTRITAS:\n"
+            "1. ANÁLISE PRELIMINAR OBRIGATÓRIA: Antes de preencher qualquer lista, escreva sua 'analise_preliminar' localizando no texto a Admissão, Demissão, Função e o Dispositivo da Sentença.\n"
+            "2. FIDELIDADE CONTRATUAL: É PROIBIDO usar o valor padrão 'Não informada' se as datas e a função estiverem no 'RELATÓRIO DOS FATOS' ou na Petição/CTPS/TRCT fornecidos.\n"
+            "3. O DISPOSITIVO É A LEI: Baseie as 'verbas_deferidas' EXCLUSIVAMENTE no Dispositivo e Fundamentação do juiz. NUNCA extraia dados baseando-se apenas nos pedidos da petição inicial.\n"
+            "4. ACOLHIMENTO PARCIAL = DEFERIDO: Se o autor pediu 3 horas e ganhou 1 hora, a verba é 'Procedente em Parte' e DEVE constar em 'verbas_deferidas', extraindo a base de cálculo, divisor e reflexos reais da decisão.\n"
+            "5. VERBAS REJEITADAS: Pedidos que o juiz julgou improcedentes vão APENAS para 'verbas_nao_integrantes'. A ação só é 'Totalmente Improcedente' se 100% dos pedidos falharam.\n"
+            "6. SEM PLACEHOLDERS: Use apenas os valores finais encontrados no texto. Se o juiz não detalhou um parâmetro como o divisor ou reflexo, escreva 'Não especificado na decisão'. JAMAIS invente parâmetros.\n"
+            
+            "OBJETIVIDADE MÁXIMA: Siga o JSON Schema rigorosamente."
         )
 
     # =========================================================================
@@ -515,8 +496,6 @@ class AnalystAgent:
             "temperature": 0.0,
             "max_tokens": 8192,
             "response_format": {"type": "json_object"},
-            # Modelos de raciocínio (ex: dots-note, deepseek-r1) queimam o budget
-            # de tokens "pensando" e devolvem o content vazio: desativa o thinking.
             "reasoning": {"effort": "none", "exclude": True}
         }
 
@@ -759,9 +738,9 @@ class AnalystAgent:
                 options={
                     "temperature": 0.0,
                     "top_p": 0.1,
-                    "repeat_penalty": 1.15,
+                    "repeat_penalty": 1.02,
                     "num_ctx": 8192,
-                    "num_predict": 3000
+                    "num_predict": 4096
                 }
             )
             raw = response['message']['content']

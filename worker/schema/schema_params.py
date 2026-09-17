@@ -19,6 +19,7 @@ class DadosContratuais(BaseModel):
     periodo_contratual: str = Field(default="Todo o pacto", description="Período do vínculo de emprego")
 
 class VerbaParametrizada(BaseModel):
+    citacao_sentenca: str = Field(description="Obrigatório: Copie entre aspas o trecho exato da sentença que defere e fixa os parâmetros desta verba.")
     nome_verba: str = Field(description="Nome da verba (ex: Horas Extras, Intervalo Intrajornada, Diferenças Salariais, Adicional Noturno)")
     tipo_procedencia: str = Field(default="Procedente em Parte", description="'Procedente' ou 'Procedente em Parte'")
     comando_decisao: str = Field(default="", description="Comando condenatório do juiz: o que exatamente foi deferido na fundamentação/dispositivo")
@@ -51,16 +52,15 @@ class VerbaNaoIntegrante(BaseModel):
     motivo: str = Field(default="", description="Razão sucinta do indeferimento na sentença/acórdão")
 
 class FichaParametrizacaoSchema(BaseModel):
+    analise_preliminar: str = Field(description="Raciocínio obrigatório: Resuma em 1 parágrafo quem ganhou a ação, quais os dados do contrato (admissão/demissão/função) citados no texto, e quais verbas foram expressamente deferidas no dispositivo da sentença. Faça isso antes de preencher os demais campos.")
     identificacao: IdentificacaoProcesso = Field(default_factory=IdentificacaoProcesso)
     contrato: DadosContratuais = Field(default_factory=DadosContratuais)
     
-    # Verbas com condenação (Procedentes integrais OU em parte)
     verbas_deferidas: List[VerbaParametrizada] = Field(
         default_factory=list,
         description="Lista de TODAS as verbas deferidas ou PARCIALMENTE DEFERIDAS (com qualquer condenação pecuniária)"
     )
     
-    # Verbas sem condenação (Pedidos totalmente rejeitados)
     verbas_nao_integrantes: List[VerbaNaoIntegrante] = Field(
         default_factory=list,
         description="Lista de pedidos que foram TOTALMENTE REJEITADOS / INDEFERIDOS na sentença/acórdão"
