@@ -724,21 +724,26 @@ class AnalystAgent:
     ) -> Dict[str, Any]:
         logger.info(f"Analyst: Inferência local Ollama ({self.ollama_model})...")
         user_prompt = self._build_context_with_preamble(context, process_num, pre_meta, catalogo_pecas)
+        schema_json = json.dumps(FichaParametrizacaoSchema.model_json_schema(), ensure_ascii=False)
+        system_instructions = (
+            f"{self._system_prompt}\n\n"
+            f"SCHEMA JSON OBRIGATÓRIO. Retorne APENAS o JSON preenchido, sem formatação markdown ou texto extra:\n{schema_json}"
+        )
 
         raw = ""
         try:
             response = self.ollama_client.chat(
                 model=self.ollama_model,
                 messages=[
-                    {"role": "system", "content": self._system_prompt},
+                    {"role": "system", "content": system_instructions},
                     {"role": "user", "content": user_prompt}
                 ],
-                format=FichaParametrizacaoSchema.model_json_schema(),
+                format="json",
                 think=False,
                 options={
                     "temperature": 0.0,
                     "top_p": 0.1,
-                    "repeat_penalty": 1.02,
+                    "repeat_penalty": 1.15,
                     "num_ctx": 8192,
                     "num_predict": 4096
                 }
@@ -748,7 +753,6 @@ class AnalystAgent:
             try:
                 parsed = FichaParametrizacaoSchema.model_validate_json(raw)
             except (ValueError, ValidationError) as val_err:
-                # Tenta reparo sintático local antes do fallback total
                 logger.warning(f"Validação local falhou ({val_err}). Tentando reparo/self-heal...")
                 try:
                     repaired = self._unwrap_root_dict(self._clean_and_parse_json(raw))
