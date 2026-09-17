@@ -736,9 +736,9 @@ class AnalystAgent:
                 format=FichaParametrizacaoSchema.model_json_schema(),
                 think=False,
                 options={
-                    "temperature": 0.0,
+                    "temperature": 0.05,
                     "top_p": 0.1,
-                    "repeat_penalty": 1.15,
+                    "repeat_penalty": 1.0,
                     "num_ctx": 8192,
                     "num_predict": 4096
                 }
