@@ -724,21 +724,16 @@ class AnalystAgent:
     ) -> Dict[str, Any]:
         logger.info(f"Analyst: Inferência local Ollama ({self.ollama_model})...")
         user_prompt = self._build_context_with_preamble(context, process_num, pre_meta, catalogo_pecas)
-        schema_json = json.dumps(FichaParametrizacaoSchema.model_json_schema(), ensure_ascii=False)
-        system_instructions = (
-            f"{self._system_prompt}\n\n"
-            f"SCHEMA JSON OBRIGATÓRIO. Retorne APENAS o JSON preenchido, sem formatação markdown ou texto extra:\n{schema_json}"
-        )
 
         raw = ""
         try:
             response = self.ollama_client.chat(
                 model=self.ollama_model,
                 messages=[
-                    {"role": "system", "content": system_instructions},
+                    {"role": "system", "content": self._system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                format="json",
+                format=FichaParametrizacaoSchema.model_json_schema(),
                 think=False,
                 options={
                     "temperature": 0.0,
