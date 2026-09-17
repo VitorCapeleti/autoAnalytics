@@ -739,7 +739,7 @@ class AnalystAgent:
                     "temperature": 0.05,
                     "top_p": 0.1,
                     "repeat_penalty": 1.0,
-                    "num_ctx": 8192,
+                    "num_ctx": 10240,
                     "num_predict": 4096
                 }
             )
