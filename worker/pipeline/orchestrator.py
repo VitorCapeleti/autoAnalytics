@@ -34,7 +34,7 @@ class PipelineOrchestrator:
         self.execution_mode = os.getenv("EXECUTION_MODE", "production").lower()
         self.max_tabular_pages = int(os.getenv("MAX_TABULAR_PAGES", "250"))
         self.is_local_mode = self.execution_mode not in ("test", "openrouter")
-        self.decisions_budget = 8_000 if self.is_local_mode else 16_000
+        self.decisions_budget = 12_000 if self.is_local_mode else 16_000
         self.rag_max_blocks = 4 if self.is_local_mode else 6
 
         logger.info(
@@ -242,8 +242,8 @@ class PipelineOrchestrator:
         # Budget global do bloco decisório (~15k chars ≈ 5k tokens, dentro dos 8k do Qwen)
         MAX_TOTAL_CHARS = self.decisions_budget
         if self.is_local_mode:
-            HEAD_FIRST, TAIL_FIRST = 10000, 6500
-            HEAD_NEXT, TAIL_NEXT = 5000, 4000 
+            HEAD_FIRST, TAIL_FIRST = 7000, 3500
+            HEAD_NEXT, TAIL_NEXT = 3000, 2000 
         else:
             # Nuvem (OpenRouter): janela ampla, preserva mais fundamentação
             HEAD_FIRST, TAIL_FIRST = 7000, 3500
