@@ -134,7 +134,7 @@ class HybridRAG:
         final_ranks = np.argsort(rrf_scores)[::-1]
         return [self.chunks[idx] for idx in final_ranks[:top_k]]
 
-    def extract_thematic_context(self) -> str:
+    def extract_thematic_context(self, max_blocks: int = 6) -> str:
         """Recupera seletivamente chunks decisórios sem inflar o contexto."""
         selected_chunks: Dict[str, Dict[str, Any]] = {}
 
@@ -162,9 +162,10 @@ class HybridRAG:
                 if res["chunk_id"] not in selected_chunks:
                     selected_chunks[res["chunk_id"]] = res
 
-        # Limita estritamente a 6 blocos (~2.000 tokens) para respeitar o context budget
+        # Limita o número de blocos conforme o orçamento do provedor ativo
+        # (local usa 3 blocos ~1.200 tokens para caber no num_ctx 8192 do Qwen)
         blocks = []
-        for c in list(selected_chunks.values())[:6]:
+        for c in list(selected_chunks.values())[:max_blocks]:
             blocks.append(f'<decisao fls="{c["fls"]}">\n{c["text"]}\n</decisao>')
 
         return "\n\n".join(blocks)

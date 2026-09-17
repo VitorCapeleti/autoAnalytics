@@ -60,7 +60,12 @@ class AnalystAgent:
             "   - Baseie 'verbas_deferidas' e 'resultado_acao' EXCLUSIVAMENTE no dispositivo e na fundamentação das decisões, "
             "NUNCA nos pedidos da petição inicial.\n"
             "   - Se o dispositivo contém QUALQUER comando condenatório, é OBRIGATÓRIO listar a verba correspondente.\n"
-            "7. OBJETIVIDADE: Seja telegráfico e direto. Responda apenas com o JSON Schema solicitado."
+            "7. PARÂMETROS REAIS (ANTI-PLACEHOLDER):\n"
+            "   - Extraia 'base_calculo', 'divisor', 'percentual_quantidade_valor' e 'reflexos' DIRETAMENTE do texto da decisão.\n"
+            "   - Se a decisão não fixou um parâmetro, escreva 'Critério legal / não especificado na decisão'.\n"
+            "   - É PROIBIDO inventar valores, placeholders (ex: 'value_from_dispositivo') ou nomes de variáveis.\n"
+            "   - Escreva sempre o CONTEÚDO FINAL (texto real), nunca descrições de onde buscar o dado.\n"
+            "8. OBJETIVIDADE: Seja telegráfico e direto. Responda apenas com o JSON Schema solicitado."
         )
 
     # =========================================================================
@@ -755,7 +760,7 @@ class AnalystAgent:
                     "top_p": 0.1,
                     "repeat_penalty": 1.15,
                     "num_ctx": 8192,
-                    "num_predict": 1500
+                    "num_predict": 3000
                 }
             )
             raw = response['message']['content']

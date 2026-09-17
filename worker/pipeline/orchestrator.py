@@ -33,10 +33,13 @@ class PipelineOrchestrator:
 
         self.execution_mode = os.getenv("EXECUTION_MODE", "production").lower()
         self.max_tabular_pages = int(os.getenv("MAX_TABULAR_PAGES", "250"))
+        self.is_local_mode = self.execution_mode not in ("test", "openrouter")
+        self.decisions_budget = 8_000 if self.is_local_mode else 16_000
+        self.rag_max_blocks = 4 if self.is_local_mode else 6
 
         logger.info(
             f"PipelineOrchestrator pronto | Modo: {self.execution_mode.upper()} | "
-            f"TMP: {self.tmp_dir.absolute()}"
+            f"Contexto decisório: {self.decisions_budget} chars | TMP: {self.tmp_dir.absolute()}"
         )
 
     def run_worker_loop(self, stop_event: Optional[Any] = None) -> None:
@@ -137,7 +140,7 @@ class PipelineOrchestrator:
             # que dispositivos de processos alheios (ex: ACP anexada) contaminem
             # o contexto temático (busca por 'CONDENO A RECLAMADA', 'JULGO' etc.)
             self.rag.build_index(decisoes_pecas)
-            contexto_rag = self.rag.extract_thematic_context()
+            contexto_rag = self.rag.extract_thematic_context(max_blocks=self.rag_max_blocks)
 
             context_final = (
                 f"=== ACERVO DECISÓRIO COMPLETO ===\n\n"
@@ -237,9 +240,14 @@ class PipelineOrchestrator:
         global de caracteres compatível com a janela de contexto do modelo local.
         """
         # Budget global do bloco decisório (~15k chars ≈ 5k tokens, dentro dos 8k do Qwen)
-        MAX_TOTAL_CHARS = 16000
-        HEAD_FIRST, TAIL_FIRST = 10000, 6500   # Sentença de mérito (a mais extensa)
-        HEAD_NEXT, TAIL_NEXT = 5000, 4000     # Embargos / Acórdãos
+        MAX_TOTAL_CHARS = self.decisions_budget
+        if self.is_local_mode:
+            HEAD_FIRST, TAIL_FIRST = 10000, 6500
+            HEAD_NEXT, TAIL_NEXT = 5000, 4000 
+        else:
+            # Nuvem (OpenRouter): janela ampla, preserva mais fundamentação
+            HEAD_FIRST, TAIL_FIRST = 7000, 3500
+            HEAD_NEXT, TAIL_NEXT = 3000, 2000
 
         blocos: List[str] = []
         total_chars = 0
@@ -266,14 +274,14 @@ class PipelineOrchestrator:
 
             head, tail = (HEAD_FIRST, TAIL_FIRST) if idx == 0 else (HEAD_NEXT, TAIL_NEXT)
 
-            # Respeita o orçamento global: reduz a última peça se necessário
             restante = MAX_TOTAL_CHARS - total_chars
             if restante <= 500:
                 logger.warning(f"Orçamento de contexto decisório esgotado; peça '{titulo}' omitida do prompt.")
                 break
-            if len(texto_peca) > restante:
-                proporcional_head = min(head, max(restante // 2, 250))
-                head, tail = proporcional_head, restante - proporcional_head
+
+            cap = min(head + tail, restante)
+            prop_head = max(int(cap * head / (head + tail)), 200)
+            head, tail = prop_head, cap - prop_head
 
             trecho = self._slice_decision_text(texto_peca, head, tail)
             total_chars += len(trecho)
