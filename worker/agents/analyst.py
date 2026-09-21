@@ -21,6 +21,9 @@ class AnalystAgent:
         self.ollama_host = os.getenv("OLLAMA_HOST", "http://host.docker.internal:11434")
         self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3-lexcalc")
         self.ollama_client = ollama.Client(host=self.ollama_host)
+        # Janela e orçamento de saída do modelo local (devem espelhar o Modelfile)
+        self.ollama_num_ctx = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
+        self.ollama_num_predict = int(os.getenv("OLLAMA_NUM_PREDICT", "3000"))
 
         # Remoto (OpenRouter - Teste/Homologação)
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", os.getenv("AI_API_KEY", ""))
@@ -46,7 +49,51 @@ class AnalystAgent:
             "5. VERBAS REJEITADAS: Pedidos que o juiz julgou improcedentes vão APENAS para 'verbas_nao_integrantes'. A ação só é 'Totalmente Improcedente' se 100% dos pedidos falharam.\n"
             "6. SEM PLACEHOLDERS: Use apenas os valores finais encontrados no texto. Se o juiz não detalhou um parâmetro como o divisor ou reflexo, escreva 'Não especificado na decisão'. JAMAIS invente parâmetros.\n"
             
-            "OBJETIVIDADE MÁXIMA: Siga o JSON Schema rigorosamente."
+            "OBJETIVIDADE MÁXIMA: Siga o JSON Schema rigorosamente.\n\n"
+            "EXEMPLO DE PREENCHIMENTO (estrutura de referência — extraia os valores REAIS do processo analisado):\n"
+            '"verbas_deferidas": [{\n'
+            '  "nome_verba": "Intervalo Intrajornada",\n'
+            '  "tipo_procedencia": "Procedente em Parte",\n'
+            '  "comando_decisao": "Condeno a reclamada ao pagamento de 30 minutos de intervalo '
+            'intrajornada por dia de trabalho superior a 6 horas sem registro de fruição",\n'
+            '  "base_calculo": "Salário base do reclamante",\n'
+            '  "periodo_apuracao": "08/02/2021 a 05/09/2025",\n'
+            '  "divisor": "220",\n'
+            '  "percentual_quantidade_valor": "30 minutos diários",\n'
+            '  "reflexos_deferidos": ["DSR"],\n'
+            '  "criterios_apuracao": "Somente dias com cartão de ponto válido; dedução dos dias não laborados"\n'
+            "}]"
+        )
+
+    def _ollama_chat(self, **kwargs):
+        """
+        Chama o Ollama com o modo 'thinking' DESATIVADO (think=False) quando
+        suportado: em modelos da família Qwen3 o raciocínio consome todo o
+        orçamento de num_predict e devolve o content vazio.
+        """
+        kwargs.setdefault("think", False)
+        try:
+            return self.ollama_client.chat(**kwargs)
+        except TypeError:
+            # Cliente Python do Ollama sem suporte ao parâmetro 'think'
+            kwargs.pop("think", None)
+            return self.ollama_client.chat(**kwargs)
+        except Exception as e:
+            # Servidor antigo que rejeita o campo desconhecido
+            if "think" in str(e).lower():
+                kwargs.pop("think", None)
+                return self.ollama_client.chat(**kwargs)
+            raise
+
+    @staticmethod
+    def _log_ollama_stats(response: Any) -> None:
+        """Loga métricas da geração para detectar truncamento/raciocínio rapidamente."""
+        logger.info(
+            "Ollama stats | prompt_tokens=%s | tokens_gerados=%s | done_reason=%s | thinking_present=%s",
+            getattr(response, "prompt_eval_count", "?"),
+            getattr(response, "eval_count", "?"),
+            getattr(response, "done_reason", "?"),
+            bool(getattr(getattr(response, "message", None), "thinking", None)),
         )
 
     # =========================================================================
@@ -271,7 +318,7 @@ class AnalystAgent:
             fixed_text = resp.json()["choices"][0]["message"]["content"]
         else:
             # Auto-correção na GPU local (Ollama)
-            resp = self.ollama_client.chat(
+            resp = self._ollama_chat(
                 model=self.ollama_model,
                 messages=[
                     {"role": "system", "content": heal_system},
@@ -280,8 +327,8 @@ class AnalystAgent:
                 format="json",
                 options={
                     "temperature": 0.0,
-                    "num_ctx": 8192,
-                    "num_predict": 4096
+                    "num_ctx": self.ollama_num_ctx,
+                    "num_predict": self.ollama_num_predict
                 }
             )
             fixed_text = resp["message"]["content"]
@@ -349,6 +396,19 @@ class AnalystAgent:
             id_data["data_ajuizamento"] = meta["data_ajuizamento"]
         
         id_data["fase_processual"] = meta.get("fase_processual", "Fase de Conhecimento")
+
+        # Fill-in determinístico: se a LLM deixou os dados contratuais com o valor
+        # padrão ("Não informada"), usa a extração por regex do relatório da sentença.
+        # A LLM tem precedência quando produziu conteúdo real.
+        contrato_extraido = meta.get("contrato_extraido") or {}
+        if contrato_extraido:
+            contrato = data.setdefault("contrato", {})
+            PADROES_VAZIOS = {"", "n/a", "não informada", "não informado", "não informado nos autos decisórios", "não informada nos autos decisórios"}
+            for campo, valor in contrato_extraido.items():
+                atual = str(contrato.get(campo, "") or "").strip().lower()
+                if valor and atual in PADROES_VAZIOS:
+                    contrato[campo] = valor
+                    logger.info(f"Campo contratual '{campo}' preenchido deterministicamente: {valor}")
 
         data = self._reconcile_ids_and_fls(data, catalogo_pecas)
         return self._enforce_business_rules(data, context_texto=context_texto)
@@ -666,6 +726,28 @@ class AnalystAgent:
         verbas = data.get("verbas_deferidas", [])
         upper_context = context_texto.upper()
 
+        # Honorários de sucumbência NÃO são verba de mérito da aba Parâmetros:
+        # se a LLM os listou como verba, realocar para o campo próprio de encargos.
+        verbas_limpas = []
+        for vb in verbas:
+            nome = str(vb.get("nome_verba", "")).lower()
+            if "honorário" in nome or "honorario" in nome:
+                enc = data.setdefault("atualizacao_encargos", {})
+                atual = str(enc.get("honorarios_sucumbenciais", "")).strip()
+                if atual in ("", "N/A", "n/a"):
+                    partes = [
+                        str(vb.get("comando_decisao", "") or "").strip(),
+                        str(vb.get("percentual_quantidade_valor", "") or "").strip()
+                    ]
+                    texto_honorario = " | ".join(p for p in partes if p and p.lower() not in ("n/a", "não especificado na decisão"))
+                    enc["honorarios_sucumbenciais"] = texto_honorario or vb.get("nome_verba", "Conforme decisão judicial")
+                logger.info(f"Verba '{vb.get('nome_verba')}' realocada para honorarios_sucumbenciais.")
+                continue
+            verbas_limpas.append(vb)
+        if len(verbas_limpas) != len(verbas):
+            data["verbas_deferidas"] = verbas_limpas
+            verbas = verbas_limpas
+
         marcadores_condenacao = [
             "PROCEDENTE EM PARTE", "PROCEDENTES EM PARTE", "ACOLHO EM PARTE",
             "JULGO PARCIALMENTE PROCEDENTE", "CONDENO A RECLAMADA", "CONDENO O RECLAMADO",
@@ -727,7 +809,7 @@ class AnalystAgent:
 
         raw = ""
         try:
-            response = self.ollama_client.chat(
+            response = self._ollama_chat(
                 model=self.ollama_model,
                 messages=[
                     {"role": "system", "content": self._system_prompt},
@@ -739,11 +821,22 @@ class AnalystAgent:
                     "temperature": 0.05,
                     "top_p": 0.1,
                     "repeat_penalty": 1.0,
-                    "num_ctx": 10240,
-                    "num_predict": 4096
+                    # Espelham o Modelfile (sobrescrevíveis por env para tuning sem deploy)
+                    "num_ctx": self.ollama_num_ctx,
+                    "num_predict": self.ollama_num_predict
                 }
             )
+            self._log_ollama_stats(response)
             raw = response['message']['content']
+
+            # Guarda de content vazio: se o modelo gastou tudo "pensando", o
+            # raciocínio fica em message.thinking e o JSON nunca é emitido.
+            if not raw.strip() and getattr(response.message, "thinking", None):
+                logger.error(
+                    "Ollama devolveu content vazio com raciocínio presente — o modelo "
+                    "consumiu o num_predict em 'thinking'. Considere modelo não-reasoning "
+                    "ou aumente OLLAMA_NUM_PREDICT."
+                )
 
             try:
                 parsed = FichaParametrizacaoSchema.model_validate_json(raw)

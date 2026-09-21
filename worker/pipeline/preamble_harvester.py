@@ -92,10 +92,58 @@ class PreambleHarvester:
                     relatorio += doc_sent[i].get_text("text") + "\n"
                 doc_sent.close()
                 meta["relatorio_fatos"] = relatorio[:2500].strip()
+                # Extração determinística dos dados contratuais (Deterministic-First):
+                # garante admissão/demissão/função/salário mesmo se a LLM local
+                # for fraca e deixar os campos com o valor padrão
+                meta["contrato_extraido"] = cls._extract_contract_fields(relatorio)
             except Exception as e:
                 logger.error(f"PreambleHarvester: Erro no relatório da sentença: {e}")
 
         return meta
+
+    @staticmethod
+    def _extract_contract_fields(relatorio: str) -> Dict[str, str]:
+        """
+        Extrai deterministicamente admissão, demissão, função e salário do
+        relatório dos fatos da sentença. Padrões típicos de redação judicial:
+        'admitido em 08/02/2021', 'demitido em 05/09/2025', 'função de vendedor',
+        'salário de R$ 1.500,00'.
+        """
+        out: Dict[str, str] = {}
+        if not relatorio:
+            return out
+
+        m = re.search(
+            r'(?i)(?:admitid[ao]|admiss[aã]o)(?:\s+do\s+(?:autor|reclamante))?\s*(?:em|data\s+de)?\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})',
+            relatorio
+        )
+        if m:
+            out["data_admissao"] = m.group(1)
+
+        m = re.search(
+            r'(?i)(?:demitid[ao]|dispensad[ao]|desligad[ao]|rescis[ãa]o\s+do\s+contrato)(?:\s+do\s+(?:autor|reclamante))?\s*(?:em|data\s+de)?\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})',
+            relatorio
+        )
+        if m:
+            out["data_demissao"] = m.group(1)
+
+        m = re.search(
+            r'(?i)(?:fun[çc][ãa]o|cargo)\s+(?:de|era|exercia)?\s*[:\-]?\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ /\-]{2,45})',
+            relatorio
+        )
+        if m:
+            funcao = m.group(1).strip(" .,;-")
+            if len(funcao) >= 3:
+                out["funcao"] = funcao
+
+        m = re.search(
+            r'(?i)sal[aá]rio(?:\s+(?:mensal|base|contratual))?\s*(?:de|no valor de)?\s*R\$\s*([\d\.]+(?:,\d{2})?|\d+)',
+            relatorio
+        )
+        if m:
+            out["remuneracao_base"] = f"R$ {m.group(1)}"
+
+        return out
 
     @classmethod
     def detect_fase_processual(cls, toc_titles: list[str]) -> str:

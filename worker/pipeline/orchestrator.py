@@ -34,8 +34,16 @@ class PipelineOrchestrator:
         self.execution_mode = os.getenv("EXECUTION_MODE", "production").lower()
         self.max_tabular_pages = int(os.getenv("MAX_TABULAR_PAGES", "250"))
         self.is_local_mode = self.execution_mode not in ("test", "openrouter")
-        self.decisions_budget = 16_000 if self.is_local_mode else 16_000
-        self.rag_max_blocks = 6 if self.is_local_mode else 6
+        ollama_ctx = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
+        if not self.is_local_mode:
+            self.decisions_budget = 15_000
+            self.rag_max_blocks = 6
+        elif ollama_ctx >= 12288:
+            self.decisions_budget = 13_000
+            self.rag_max_blocks = 5
+        else:
+            self.decisions_budget = 8_000
+            self.rag_max_blocks = 3
 
         logger.info(
             f"PipelineOrchestrator pronto | Modo: {self.execution_mode.upper()} | "
@@ -239,15 +247,15 @@ class PipelineOrchestrator:
         com tags XML, fatiando cada uma em cabeça+cauda e respeitando um orçamento
         global de caracteres compatível com a janela de contexto do modelo local.
         """
-        # Budget global do bloco decisório (~15k chars ≈ 5k tokens, dentro dos 8k do Qwen)
+        # Budget global do bloco decisório, escalonado pela janela real do provedor
         MAX_TOTAL_CHARS = self.decisions_budget
-        if self.is_local_mode:
-            HEAD_FIRST, TAIL_FIRST = 7000, 3500
-            HEAD_NEXT, TAIL_NEXT = 3000, 2000 
-        else:
-            # Nuvem (OpenRouter): janela ampla, preserva mais fundamentação
-            HEAD_FIRST, TAIL_FIRST = 7000, 3500
+        if self.decisions_budget >= 12_000:
+            HEAD_FIRST, TAIL_FIRST = 7000, 3500   # janela ampla (nuvem ou num_ctx >= 12k)
             HEAD_NEXT, TAIL_NEXT = 3000, 2000
+        else:
+            # Janela local apertada (8192): prioriza cabeça+cauda da sentença de mérito
+            HEAD_FIRST, TAIL_FIRST = 4800, 2400
+            HEAD_NEXT, TAIL_NEXT = 2000, 1200
 
         blocos: List[str] = []
         total_chars = 0

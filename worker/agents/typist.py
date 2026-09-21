@@ -187,9 +187,23 @@ class TypistAgent:
     # =========================================================================
     # 3. MÉTODOS AUXILIARES E EXPORTAÇÃO CHRONOLÓGICA INTELIGENTE
     # =========================================================================
+    def _ollama_chat(self, **kwargs):
+        """Chama o Ollama com 'thinking' desativado quando suportado (família Qwen3)."""
+        kwargs.setdefault("think", False)
+        try:
+            return self.ollama_client.chat(**kwargs)
+        except TypeError:
+            kwargs.pop("think", None)
+            return self.ollama_client.chat(**kwargs)
+        except Exception as e:
+            if "think" in str(e).lower():
+                kwargs.pop("think", None)
+                return self.ollama_client.chat(**kwargs)
+            raise
+
     def _infer_local(self, system: str, user: str) -> str:
         try:
-            resp = self.ollama_client.chat(
+            resp = self._ollama_chat(
                 model=self.ollama_model,
                 messages=[
                     {"role": "system", "content": system},
@@ -273,13 +287,12 @@ class TypistAgent:
             "- Apenas números decimais com ponto (sem 'R$'). Use null para rubricas ausentes no mês."
         )
 
-        user_prompt = f"EXTRATOS DA FICHA FINANCEIRA:\n{text_context[:10000]}\n\nJSON:"
-
-        try:
+        def _extrair(ctx_limit: int) -> Dict[str, Any]:
+            user_prompt = f"EXTRATOS DA FICHA FINANCEIRA:\n{text_context[:ctx_limit]}\n\nJSON:"
             if exec_mode in ("test", "openrouter"):
                 raw = self._infer_openrouter(system_prompt, user_prompt, max_tokens=4096)
             else:
-                resp = self.ollama_client.chat(
+                resp = self._ollama_chat(
                     model=self.ollama_model,
                     messages=[
                         {"role": "system", "content": system_prompt},
@@ -290,7 +303,18 @@ class TypistAgent:
                 )
                 raw = resp['message']['content'].strip()
 
-            data = self._parse_json_resiliente(raw)
+            parsed = self._parse_json_resiliente(raw)
+            return parsed if isinstance(parsed, dict) else {}
+
+        try:
+            data = _extrair(10000)
+
+            # Retry determinístico com contexto reduzido quando o modelo local
+            # não conseguiu estruturar nada (contexto longo demais para o modelo)
+            if (not data.get("linhas") or not data.get("colunas_verbas")) and len(text_context) > 6000:
+                logger.warning("Ficha financeira vazia na 1ª tentativa. Repetindo com contexto reduzido (6k chars)...")
+                data = _extrair(6000)
+
             if not isinstance(data, dict):
                 return {"colunas_verbas": [], "linhas": []}
             return data
