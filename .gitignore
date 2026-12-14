@@ -1,2 +1,9 @@
 .env
 docker-compose.test.yml
+context.md
+/worker/__pycache__/
+/worker/agents/__pycache__/
+/worker/pipeline/__pycache__/
+/worker/schema/__pycache__/
+/worker/storage/__pycache__/
+/worker/database/__pycache__/
